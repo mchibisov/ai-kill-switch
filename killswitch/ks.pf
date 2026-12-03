@@ -1,4 +1,4 @@
-# ks: kill switch для VPN-клиентов на Xray: Happ, OneXray, OneXraySE (якорь pf "ks").
+# ks: kill switch для VPN-клиентов на Xray: Happ, INCY, OneXray, OneXraySE (якорь pf "ks").
 # Идея: программы пользователя выходят наружу только через туннель VPN (utun),
 # в локальную сеть, к адресам из direct.conf и, в обычном режиме, к RU-сетям.
 # При наличии /etc/ks/strict скрипт ks убирает проход к <ks_ru> и <ks_servers>.

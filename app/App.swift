@@ -1,31 +1,8 @@
-// AI Kill Switch: one menu bar app for the VPN kill switch and AI process control (Cmd+Q in Orca sleeps agents, Turn Off All, cleanup after quitting).
-import Carbon
+// AI Kill Switch: one menu bar app for the VPN kill switch and AI process control (Turn Off All, Orca sleep, cleanup after quitting).
 import Cocoa
+import ServiceManagement
 import SwiftUI
 import UserNotifications
-
-// MARK: - Global hot keys (Carbon: no Accessibility permission needed)
-
-var hotKeyActions: [UInt32: () -> Void] = [:]
-
-func installHotKeyHandler() {
-    var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-    InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
-        var hk = EventHotKeyID()
-        GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
-                          nil, MemoryLayout<EventHotKeyID>.size, nil, &hk)
-        let id = hk.id
-        DispatchQueue.main.async { hotKeyActions[id]?() }
-        return noErr
-    }, 1, &spec, nil, nil)
-}
-
-func registerHotKey(id: UInt32, keyCode: Int, modifiers: Int) -> EventHotKeyRef? {
-    var ref: EventHotKeyRef?
-    let hkID = EventHotKeyID(signature: OSType(0x4149_4354), id: id)  // 'AICT'
-    RegisterEventHotKey(UInt32(keyCode), UInt32(modifiers), hkID, GetApplicationEventTarget(), 0, &ref)
-    return ref
-}
 
 // MARK: - Dialog helpers
 
@@ -46,12 +23,17 @@ func raise(_ alert: NSAlert) {
 
 /// Asks for a number of minutes (1...max). Returns nil on Cancel or bad input.
 func askMinutes(_ title: String, _ text: String, max: Int) -> Int? {
+    askNumber(title, text, unit: "minutes", max: max)
+}
+
+/// Asks for a whole number (1...max) of `unit`. Returns nil on Cancel or bad input.
+func askNumber(_ title: String, _ text: String, unit: String, max: Int) -> Int? {
     NSApp.activate()
     let alert = NSAlert()
     alert.messageText = title
     alert.informativeText = text
     let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
-    field.placeholderString = "minutes"
+    field.placeholderString = unit
     alert.accessoryView = field
     alert.addButton(withTitle: "OK")
     alert.addButton(withTitle: "Cancel")
@@ -161,8 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     let store = Store()
     var statusItem: NSStatusItem!
     let popover = NSPopover()
-    var orcaQuitKey: EventHotKeyRef?
-    var offKey: EventHotKeyRef?
+    var updateTimer: Timer?
     var busy = false
     lazy var processWindow = ProcessWindow()
     var settingsWindow: NSWindow?
@@ -184,18 +165,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         store.onIconChange = { [weak self] in self?.updateIcon() }
         updateIcon()
 
-        installHotKeyHandler()
-        hotKeyActions[1] = { [weak self] in self?.turnOffAll() }
-        hotKeyActions[2] = { [weak self] in self?.orcaCmdQ() }
-        offKey = registerHotKey(id: 1, keyCode: kVK_ANSI_A, modifiers: controlKey | optionKey | cmdKey)
-
-        store.turnOffShortcutAvailable = offKey != nil
-
         let ws = NSWorkspace.shared.notificationCenter
-        ws.addObserver(self, selector: #selector(appActivated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         ws.addObserver(self, selector: #selector(appTerminated(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         ws.addObserver(self, selector: #selector(appLaunched(_:)), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
-        updateOrcaKey(frontmost: NSWorkspace.shared.frontmostApplication)
+        firstRun()
+        startUpdates()
+    }
+
+    /// First launch on this Mac: if the kill switch is not installed yet, offer a star once it is.
+    func firstRun() {
+        let d = UserDefaults.standard
+        guard !d.bool(forKey: "didFirstRun") else { return }
+        d.set(true, forKey: "didFirstRun")
+        if !FileManager.default.fileExists(atPath: KillSwitch.path) { d.set(true, forKey: "firstInstallStarOfferPending") }
+        // Recommended: launch at login. Applied once; the user can turn it off in Settings.
+        if Defaults.launchAtLogin, SMAppService.mainApp.status == .notRegistered { store.setLaunchAtLogin(true) }
     }
 
     // MARK: menu bar icon
@@ -261,6 +245,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             cleanUp: { [weak self] in self?.cleanUp() },
             openSettings: { [weak self] in self?.popover.performClose(nil); self?.openSettings() }
         )))
+        let d = UserDefaults.standard
+        if d.bool(forKey: "firstInstallStarOfferPending"), store.ks.state == .on, store.ks.trialUntil == nil {
+            d.removeObject(forKey: "firstInstallStarOfferPending")
+            store.showStarOffer = true
+        }
         host.sizingOptions = .preferredContentSize
         popover.contentViewController = host
         store.setPopoverOpen(true)
@@ -285,6 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         if let m = outsideMonitor { NSEvent.removeMonitor(m); outsideMonitor = nil }
         if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
         store.setPopoverOpen(false)
+        store.showStarOffer = false
         popover.contentViewController = nil
     }
 
@@ -295,9 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             }))
             let w = NSWindow(contentViewController: host)
             w.title = "AI Kill Switch Settings"
-            w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            w.setContentSize(NSSize(width: 712, height: 570))
-            w.contentMinSize = NSSize(width: 680, height: 460)
+            w.styleMask = [.titled, .closable, .miniaturizable]
             w.isReleasedWhenClosed = false
             w.delegate = self
             w.center()
@@ -451,70 +439,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
     // MARK: Orca
 
-    func orcaApp() -> NSRunningApplication? { NSRunningApplication.runningApplications(withBundleIdentifier: orcaID).first }
-    func quitOrcaPlain() { orcaApp()?.terminate() }
-
-    func orcaCmdQ() {
-        guard !busy else { return }
-        runTool("orca-sleep-all", ["--status"]) { [weak self] r in
-            guard let self else { return }
-            guard let j = r.json, j["ok"] as? Bool != false else {
-                let c = ask("Quit Orca", "Couldn't read the agents' state.\n\nQuit anyway? Any running agents keep going in the background.",
-                            buttons: ["Cancel", "Quit"], icon: orcaIcon, style: .warning)
-                if c == "Quit" { self.quitOrcaPlain() }
-                return
-            }
-            let live = j["live"] as? [[String: Any]] ?? []
-            if live.isEmpty { self.quitOrcaPlain(); return }
-            let busy = live.filter { $0["busy"] as? Bool ?? false }
-            if busy.isEmpty {
-                let c = ask("Quit Orca", "Workspaces with open terminals:\n" + bulletList(names(live))
-                            + "\n\nAgents go to sleep and resume on their own when you open the workspace again.",
-                            buttons: ["Sleep & Quit", "Cancel", "Quit, Keep Agents Running"], icon: orcaIcon)
-                if c == "Sleep & Quit" { self.sleepAndQuitOrca(force: false) }
-                if c == "Quit, Keep Agents Running" { self.quitOrcaPlain() }
-            } else {
-                let c = ask("Agents are still working", "Working or waiting for you:\n" + bulletList(names(busy))
-                            + "\n\nSleeping now interrupts their current turn. The session itself is kept.",
-                            buttons: ["Cancel", "Sleep Anyway & Quit", "Quit, Keep Agents Running"], icon: orcaIcon, style: .warning)
-                if c == "Sleep Anyway & Quit" { self.sleepAndQuitOrca(force: true) }
-                if c == "Quit, Keep Agents Running" { self.quitOrcaPlain() }
-            }
-        }
-    }
-
-    func sleepAndQuitOrca(force: Bool) {
-        beginWork("Putting Orca agents to sleep")
-        runTool("ai-off", ["--only", "orca"] + (force ? ["--force"] : [])) { [weak self] r in
-            guard let self else { return }
-            self.endWork()
-            if r.code == 2 {
-                let c = ask("An agent started working again", "Sleep anyway? Its current turn will be interrupted.",
-                            buttons: ["Cancel", "Sleep Anyway & Quit"], icon: orcaIcon, style: .warning)
-                if c == "Sleep Anyway & Quit" { self.sleepAndQuitOrca(force: true) }
-                return
-            }
-            let problems = r.json?["problems"] as? [String] ?? []
-            if r.code != 0 && !problems.isEmpty {
-                let c = ask("Couldn't put Orca to sleep", problems.joined(separator: "\n")
-                            + "\n\n“Quit Completely” closes the terminals; conversations stay in session history and can be resumed by hand. A normal quit keeps agents running in the background.",
-                            buttons: ["Quit Completely…", "Cancel", "Quit, Keep Agents Running"], icon: orcaIcon, style: .warning)
-                if c == "Quit Completely…" { self.orcaQuitCompletely() }
-                if c == "Quit, Keep Agents Running" { self.quitOrcaPlain() }
-                return
-            }
-            self.report("Orca", r)
-        }
-    }
-
-    func orcaQuitCompletely() {
-        orcaApp()?.activate()
-        let script = "tell application \"System Events\" to tell process \"Orca\" to click menu item \"Quit Completely…\" of menu \"Orca\" of menu bar 1"
-        var err: NSDictionary?
-        NSAppleScript(source: script)?.executeAndReturnError(&err)
-        if err != nil { _ = ask("Quit Completely", "Open the Orca menu and choose “Quit Completely…”.", buttons: ["OK"], icon: orcaIcon) }
-    }
-
     func sleepOrca() {
         guard store.working == nil else { return }
         beginWork("Putting Orca agents to sleep")
@@ -542,24 +466,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
     // MARK: app events
 
-    func updateOrcaKey(frontmost: NSRunningApplication?) {
-        let orcaFront = frontmost?.bundleIdentifier == orcaID
-        if orcaFront && orcaQuitKey == nil {
-            orcaQuitKey = registerHotKey(id: 2, keyCode: kVK_ANSI_Q, modifiers: cmdKey)
-        } else if !orcaFront, let key = orcaQuitKey {
-            UnregisterEventHotKey(key)
-            orcaQuitKey = nil
-        }
-    }
-
-    @objc func appActivated(_ n: Notification) {
-        updateOrcaKey(frontmost: n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
-    }
-
     @objc func appTerminated(_ n: Notification) {
         guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               let id = app.bundleIdentifier, aiApps.contains(id) else { return }
-        if id == orcaID { updateOrcaKey(frontmost: nil) }
         guard !busy else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             guard let self, !self.busy else { return }
@@ -571,5 +480,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               let id = app.bundleIdentifier, aiApps.contains(id) else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.store.refreshAI() }
+    }
+}
+
+// MARK: - Updates: a daily check, the Settings › About buttons and the popover menu
+
+extension AppDelegate {
+    func startUpdates() {
+        Updater.markLaunched()
+        store.onCheckUpdates = { [weak self] in self?.checkForUpdates(manual: true) }
+        store.onInstallUpdate = { [weak self] in self?.installUpdate() }
+        // First check a few minutes after launch, then hourly ticks that check once a day.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(Int.random(in: 60...600))) { [weak self] in
+            self?.autoCheckTick(atLaunch: true)
+        }
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in self?.autoCheckTick(atLaunch: false) }
+    }
+
+    func autoCheckTick(atLaunch: Bool) {
+        guard store.autoUpdate else { return }
+        let last = UserDefaults.standard.double(forKey: "updateLastCheck")
+        guard atLaunch || Date().timeIntervalSince1970 - last >= 86400 - Double.random(in: 0...3600) else { return }
+        checkForUpdates(manual: false)
+    }
+
+    func checkForUpdates(manual: Bool) {
+        guard !store.updateBusy else { return }
+        store.updateBusy = true
+        if manual {
+            store.updateText = "Checking…"
+            store.settingsTab = "about"
+            openSettings()
+        }
+        Updater.check { result in
+            DispatchQueue.main.async {
+                self.store.updateBusy = false
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "updateLastCheck")
+                switch result {
+                case .success(let m?):
+                    let isNew = self.store.update != m
+                    self.store.update = m
+                    self.store.updateText = "Version \(m.version) is available."
+                    if isNew && !manual { self.store.notifyUpdate(m) }
+                case .success(nil):
+                    self.store.update = nil
+                    self.store.updateText = manual ? "You have the latest version." : ""
+                case .failure(let e):
+                    if manual { self.store.updateText = e.text }
+                }
+            }
+        }
+    }
+
+    func installUpdate() {
+        guard let m = store.update, !store.updateBusy else { return }
+        store.updateBusy = true
+        store.updateText = "Downloading \(m.version)…"
+        DispatchQueue.global().async {
+            let result: Result<Void, Error> = Result {
+                let s = try Updater.stage(m)
+                do {
+                    if Updater.userWritable { try Updater.swapIn(s) } else { try Updater.adminInstall(s) }
+                    try Updater.relaunch(s)
+                } catch {
+                    if Updater.userWritable { Updater.undo(s) } else { try? FileManager.default.removeItem(at: s.work) }
+                    throw error
+                }
+            }
+            DispatchQueue.main.async {
+                switch result {
+                case .success: NSApp.terminate(nil)
+                case .failure(let error):
+                    self.store.updateBusy = false
+                    self.store.updateText = (error as? UpdateError ?? .install).text
+                }
+            }
+        }
     }
 }

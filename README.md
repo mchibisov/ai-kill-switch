@@ -34,8 +34,9 @@ AI Kill Switch закрывает эту дыру на уровне систем
 
 - **Защита в ядре:** без VPN программы не выходят в интернет, пока VPN не вернётся. Работает, даже если VPN-клиент закрыт или упал.
 - **Видно всё:** какие AI-процессы живы, сколько памяти держат и идёт ли их трафик через VPN.
-- **Одна кнопка:** Turn Off All (⌃⌥⌘A) закрывает Claude Desktop, ChatGPT, Orca, OpenCode, Cursor и фоновые службы агентов, сессии сохраняются.
-- **Проверки:** утечки IPv6, UDP и DNS, страна выхода глазами Cloudflare, обычных сайтов и Google, маршруты AI-доменов в конфиге OneXray.
+- **Одна кнопка:** Turn Off All закрывает Claude Desktop, ChatGPT, Orca, OpenCode, Cursor и фоновые службы агентов, сессии сохраняются.
+- **Проверки:** утечки IPv6, UDP и DNS, страна выхода глазами Cloudflare, обычных сайтов и Google, маршруты AI-доменов в конфиге INCY и OneXray.
+- **Обновляется сам:** раз в день проверяет новую версию, ставит по кнопке с проверкой подписи.
 - **Агент не снимет защиту сам:** выключение и пауза только с Touch ID.
 - Без телеметрии, всё хранится на вашем Mac.
 
@@ -45,14 +46,19 @@ AI Kill Switch закрывает эту дыру на уровне систем
 curl -fsSL https://raw.githubusercontent.com/mchibisov/ai-kill-switch/main/install.sh | bash
 ```
 
-Установщик проверяет контрольную сумму и подпись, кладёт приложение в «Программы» и открывает его. Дальше:
+Или через Homebrew:
+
+```bash
+brew install --cask mchibisov/tap/ai-kill-switch
+```
+
+Установщик проверяет контрольную сумму и подпись, кладёт приложение в «Программы» и открывает его. Gatekeeper ничего не спрашивает. Дальше:
 
 1. Щит в строке меню → **Install Kill Switch…** → пароль администратора.
 2. 3 минуты пробного режима: проверьте, что сайты открываются, и нажмите **Keep Protection**. Не нажали: защита выключится сама.
-3. **Settings → Application → Launch at login**.
-4. Пользуетесь Happ: скопируйте ссылку подписки и выполните `pbpaste | sudo ks subscription set`.
+3. Пользуетесь Happ, INCY или OneXray из App Store: **Settings → VPN → Subscription**, вставьте ссылку подписки.
 
-**Или скачайте** `AIKillSwitch.zip` из [Releases](https://github.com/mchibisov/ai-kill-switch/releases/latest). Приложение не нотаризовано Apple: при первом запуске Системные настройки → Конфиденциальность и безопасность → **Всё равно открыть**.
+**Или скачайте** `AIKillSwitch.zip` из [Releases](https://github.com/mchibisov/ai-kill-switch/releases/latest). Приложение не нотаризовано Apple: при скачивании браузером macOS попросит Системные настройки → Конфиденциальность и безопасность → **Всё равно открыть**.
 
 **Или соберите сами** (нужны только Command Line Tools: `xcode-select --install`):
 
@@ -68,8 +74,9 @@ git clone https://github.com/mchibisov/ai-kill-switch.git && cd ai-kill-switch &
 
 | Клиент | Защита | Проверка маршрутов AI |
 |---|---|---|
-| Happ (App Store) | да, с подпиской в `ks` | страна выхода |
-| OneXray (App Store) | да | да |
+| Happ (App Store) | да, с подпиской | страна выхода |
+| INCY (App Store) | да, подписка для пинга серверов | да |
+| OneXray (App Store) | да, подписка для пинга серверов | да |
 | OneXraySE | да | да |
 
 ## Как это работает
@@ -87,7 +94,7 @@ git clone https://github.com/mchibisov/ai-kill-switch.git && cd ai-kill-switch &
 - Без VPN системный DNS идёт к провайдеру: он видит имена сайтов, сами сайты ваш IP не получают.
 - Apple не поддерживает pf как публичный API: после крупного обновления macOS проверьте защиту командой `ks test`.
 
-Подробно про значки, кнопки и настройки: [docs/MANUAL.md](docs/MANUAL.md). Та же документация открывается в приложении: Settings → Documentation.
+Подробно про значки, кнопки и настройки: [docs/MANUAL.md](docs/MANUAL.md). Та же документация открывается в приложении: меню «…» → Documentation.
 
 ## Лицензия
 

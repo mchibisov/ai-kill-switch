@@ -7,7 +7,7 @@ let binDir = (Bundle.main.resourceURL?.appendingPathComponent("bin").path ?? "")
 /// Kill switch sources inside the bundle, used by Install Kill Switch….
 let bundledKS = Bundle.main.resourceURL?.appendingPathComponent("killswitch/ks").path ?? ""
 /// Clients whose tunnels the kill switch recognizes. Kept in one place for Settings and docs.
-let supportedVPNClients = "Happ, OneXray, OneXraySE"
+let supportedVPNClients = "Happ, INCY, OneXray, OneXraySE"
 let orcaID = "com.stablyai.orca"
 let orcaIcon = NSImage(contentsOfFile: "/Applications/Orca.app/Contents/Resources/icon.icns")
 let aiApps: Set<String> = [
@@ -179,7 +179,7 @@ struct KillSwitchStatus {
             }
             s.vpnUp = (j["vpn"] as? Bool) ?? (j["vpn_up"] as? Bool)
             s.tunIP = j["tun_ip"] as? String
-            s.vpnClient = (j["vpn_client"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            s.vpnClient = (j["vpn_client"] as? String).flatMap { $0.isEmpty ? nil : ($0.lowercased() == "incy" ? "INCY" : $0) }
             s.autostart = j["autostart"] as? Bool
             s.strict = j["strict"] as? Bool
             s.dnsGuard = j["dns_guard"] as? Bool

@@ -1,0 +1,83 @@
+name: Update Homebrew tap
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-homebrew-tap
+
+jobs:
+  update:
+    if: github.repository == 'mchibisov/ai-kill-switch' && (github.event_name == 'workflow_dispatch' || !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify the latest stable release archive
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          version=${tag#v}
+          archive="AIKillSwitch-$version.zip"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$archive" --pattern "$archive.sha256"
+          expected=$(awk 'NR == 1 { print $1 }' "$archive.sha256")
+          actual=$(sha256sum "$archive" | cut -d ' ' -f1)
+          if [[ "$expected" != "$actual" ]]; then
+            echo "SHA-256 mismatch for $archive" >&2
+            exit 1
+          fi
+          printf 'version=%s\nsha256=%s\n' "$version" "$actual" >> "$GITHUB_OUTPUT"
+
+      - name: Update cask version and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_SHA256: ${{ steps.release.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          : "${TAP_DEPLOY_KEY:?Set HOMEBREW_TAP_DEPLOY_KEY for mchibisov/homebrew-tap}"
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          umask 077
+          printf '%s\n' "$TAP_DEPLOY_KEY" > "$ssh_dir/key"
+          unset TAP_DEPLOY_KEY
+          gh api meta --jq '.ssh_keys[] | select(startswith("ssh-ed25519 ")) | "github.com " + .' > "$ssh_dir/known_hosts"
+          test -s "$ssh_dir/known_hosts" || exit 1
+          export GIT_SSH_COMMAND="ssh -F /dev/null -i $ssh_dir/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts"
+          git clone --quiet --branch main --single-branch git@github.com:mchibisov/homebrew-tap.git tap
+          python3 - <<'PY' || exit 1
+          import os
+          import re
+          from pathlib import Path
+
+          path = Path("tap/Casks/ai-kill-switch.rb")
+          cask = path.read_text()
+          version = os.environ["RELEASE_VERSION"]
+          checksum = os.environ["RELEASE_SHA256"]
+          version_line = r'^  version "([0-9]+\.[0-9]+\.[0-9]+)"$'
+          sha_line = r'^  sha256 "[0-9a-f]{64}"$'
+          versions = re.findall(version_line, cask, re.M)
+          if len(versions) != 1 or len(re.findall(sha_line, cask, re.M)) != 1:
+              raise SystemExit("Unexpected version or checksum in the AI Kill Switch cask")
+          if tuple(map(int, versions[0].split("."))) > tuple(map(int, version.split("."))):
+              raise SystemExit("Refusing to replace a newer cask")
+          updated = re.sub(version_line, f'  version "{version}"', cask, flags=re.M)
+          updated = re.sub(sha_line, f'  sha256 "{checksum}"', updated, flags=re.M)
+          if cask != updated:
+              path.write_text(updated)
+          PY
+          if ! git -C tap diff --quiet -- Casks/ai-kill-switch.rb; then
+            git -C tap -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "chore: update AI Kill Switch to $RELEASE_VERSION" -- Casks/ai-kill-switch.rb
+            git -C tap push origin HEAD:main
+          fi

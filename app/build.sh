@@ -3,10 +3,10 @@
 #   app/build.sh            build, install, restart
 #   app/build.sh --no-run   build into build/ only
 #   app/build.sh --system   install or update the root-owned copy in /Library (startup protection)
-#   app/build.sh --release  build zips and checksums for a GitHub release into build/dist
+#   app/build.sh --release  build zips, checksums and the signed latest.json for a GitHub release into build/dist
 set -euo pipefail
 ROOT="${0:A:h:h}"
-VERSION="1.0.0"
+VERSION=$(tr -d '[:space:]' < "$ROOT/VERSION")
 BUILD=$(date -u +%y%m%d%H%M)
 TARGET="arm64-apple-macos14.0"
 OUT="$ROOT/build/AI Kill Switch.app"
@@ -16,8 +16,11 @@ mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources" "$OUT/Contents/Library/
 cp "$ROOT/app/local.ai-kill-switch.guard.plist" "$OUT/Contents/Library/LaunchDaemons/"
 
 # Menu bar app
+# Update manifest public key (private key: ~/.config/ai-kill-switch/update-private.key, never in the repo).
+GEN="$ROOT/build/gen"; mkdir -p "$GEN"
+printf 'let UPDATE_PUBLIC_KEY = "%s"\n' "$(tr -d '[:space:]' < "$ROOT/app/UpdateKey.txt")" > "$GEN/UpdateKey.swift"
 swiftc -O -warnings-as-errors -module-cache-path "$ROOT/build/swift-cache" -swift-version 5 -target "$TARGET" -o "$OUT/Contents/MacOS/AIKillSwitch" \
-  "$ROOT"/app/*.swift
+  "$ROOT"/app/*.swift "$GEN/UpdateKey.swift"
 
 cp "$ROOT/app/assets/AppIcon.icns" "$OUT/Contents/Resources/AppIcon.icns"
 cp "$ROOT"/docs/MANUAL.md "$OUT/Contents/Resources/"
@@ -40,7 +43,6 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$BUILD</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
-  <key>NSAppleEventsUsageDescription</key><string>Used only to choose Orca's “Quit Completely…” menu item when sleeping fails.</string>
 </dict></plist>
 PLIST
 
@@ -51,12 +53,16 @@ echo "built $OUT ($VERSION, build $BUILD)"
 
 [[ "${1:-}" == "--no-run" ]] && exit 0
 if [[ "${1:-}" == "--release" ]]; then
-  # GitHub Release assets: a versioned zip and the same zip under a fixed name for install.sh.
+  # GitHub Release assets: a versioned zip (named in the signed manifest and the Homebrew cask),
+  # the same zip under a fixed name for install.sh, checksums, and latest.json for the in-app updater.
   python3 -m unittest discover -s "$ROOT/tests" >/dev/null 2>&1 || { echo "tests failed"; exit 1; }
   D="$ROOT/build/dist"; rm -rf "$D"; mkdir -p "$D"
   (cd "$ROOT/build" && ditto -c -k --sequesterRsrc --keepParent "AI Kill Switch.app" "$D/AIKillSwitch-$VERSION.zip")
   cp "$D/AIKillSwitch-$VERSION.zip" "$D/AIKillSwitch.zip"
   (cd "$D" && shasum -a 256 "AIKillSwitch-$VERSION.zip" > "AIKillSwitch-$VERSION.zip.sha256" && shasum -a 256 AIKillSwitch.zip > AIKillSwitch.zip.sha256)
+  node "$ROOT/scripts/sign-update.js" "${UPDATE_KEY:-$HOME/.config/ai-kill-switch/update-private.key}" "$D/AIKillSwitch-$VERSION.zip" \
+    "$VERSION" "$BUILD" "14.0" "https://github.com/mchibisov/ai-kill-switch/releases/download/v$VERSION/AIKillSwitch-$VERSION.zip" \
+    "$ROOT/scripts/release-notes.json" "$D/latest.json" >/dev/null
   ls -1 "$D"
   exit 0
 fi

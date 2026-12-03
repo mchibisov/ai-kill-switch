@@ -29,6 +29,7 @@ BUNDLED_LABEL=local.ai-kill-switch.guard
 OLD_LABEL=local.ks   # до 02.12.2026; запись в «Объектах входа» могла остаться выключенной
 SUBURL=$ETC/subscription.url   # URL подписки (секрет, только root)
 SUBHOSTS=$ETC/subscription.hosts
+SUBHOURS=$ETC/subscription.hours   # как часто обновлять подписку, часов (по умолчанию 1)
 PLIST=/Library/LaunchDaemons/$LABEL.plist
 SUDOERS=/etc/sudoers.d/ks
 RIPE_URL=https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-latest
@@ -70,8 +71,34 @@ ensure_files() {
 # direct.conf и servers.txt резолвятся здесь, нерезолвящиеся пропускаются.
 # Системный резолвер (mDNSResponder). dig читает /etc/resolv.conf, а при OneXraySE он пустой:
 # каждый dig ждал таймаут, и включение занимало ~3 минуты.
+# Клиенты с FakeDNS (INCY, sing-box, Clash) при подключённом VPN отвечают на системные запросы
+# фальшивыми адресами (198.18.0.0/15, 240.0.0.0/4, fc00::/7). Такие адреса бесполезны в таблицах
+# и вытесняли бы настоящие из кэша: тогда имя спрашиваем у DNS-over-HTTPS (идёт через туннель).
+is_fake_ip() { echo "$1" | grep -qiE '^(198\.1[89]\.|2(4[0-9]|5[0-5])\.|0\.|127\.|f[cd][0-9a-f]{2}:)'; }
+resolve_doh() {
+  local url type
+  # общий лимит на проход (resolve_to_ips держит блокировку): без DoH остаётся кэш
+  [ "$(date +%s)" -lt "${DOH_DEADLINE:-0}" ] || return 1
+  for url in "https://1.1.1.1/dns-query" "https://8.8.8.8/resolve"; do
+    { for type in A AAAA; do
+        curl -q -fsS --max-time 3 -H 'accept: application/dns-json' "$url?name=$1&type=$type" 2>/dev/null
+        echo
+      done; } | grep -oE '"type": *(1|28), *"TTL": *[0-9]+, *"data": *"[0-9a-fA-F.:]+"' | sed -E 's/.*"([^"]+)"$/\1/' | grep . && return 0
+    [ "$(date +%s)" -lt "$DOH_DEADLINE" ] || return 1
+  done
+  return 1
+}
 resolve_name() {
-  dscacheutil -q host -a name "$1" 2>/dev/null | awk '/^ip_address:/ {print $2} /^ipv6_address:/ {print $2}'
+  local ips ip real=""
+  ips=$(dscacheutil -q host -a name "$1" 2>/dev/null | awk '/^ip_address:/ {print $2} /^ipv6_address:/ {print $2}')
+  for ip in $ips; do is_fake_ip "$ip" || real="$real$ip
+"; done
+  if [ -n "$real" ]; then printf '%s' "$real"
+  elif [ -n "$ips" ]; then
+    # только фальшивые адреса: свежий кэш (до 6 часов) не спрашиваем заново, иначе DoH
+    awk -v h="$1" -v min="$(( $(date +%s) - 6 * 3600 ))" '$1 == h && $3 >= min {print "cached " $2; f=1} END {exit !f}' "$RESOLVED" 2>/dev/null \
+      || resolve_doh "$1"
+  fi
 }
 
 # Последние удачные адреса каждого имени: при сбое DNS (смена сети, блокировка DNS) имя
@@ -79,21 +106,24 @@ resolve_name() {
 RESOLVED=$ETC/resolved.cache
 resolve_to_ips() {
   local line ips
+  DOH_DEADLINE=$(( $(date +%s) + 45 ))
   sed -e 's/#.*//' -e 's/[[:space:]]//g' "$1" 2>/dev/null | sed '/^$/d' | while read -r line; do
     if echo "$line" | grep -qE '^[0-9.]+(/[0-9]+)?$|:'; then echo "$line"
     else
       ips=$(resolve_name "$line")
-      if [ -n "$ips" ]; then
+      if [ -n "$ips" ] && [ "${ips#cached }" != "$ips" ]; then
+        printf '%s\n' "$ips" | sed 's/^cached //'   # из кэша: отметку времени не обновляем
+      elif [ -n "$ips" ]; then
         printf '%s\n' "$ips"
         { awk -v h="$line" '$1 != h' "$RESOLVED" 2>/dev/null
           printf '%s\n' "$ips" | awk -v h="$line" -v t="$(date +%s)" '{print h, $1, t}'; } > "$RESOLVED.tmp" &&
           mv "$RESOLVED.tmp" "$RESOLVED" && chmod 644 "$RESOLVED"
       else
         # не дольше 7 дней: адрес удалённого из DNS узла мог уйти другому сервису
-        awk -v h="$line" -v min="$(( $(date +%s) - 7 * 86400 ))" '$1 == h && $3 >= min {print $2}' "$RESOLVED" 2>/dev/null
+        awk -v h="$line" -v min="$(( $(date +%s) - 7 * 86400 ))" '$1 == h && $3 >= min && $2 !~ /^(198\.1[89]\.|2(4[0-9]|5[0-5])\.)/ {print $2}' "$RESOLVED" 2>/dev/null
       fi
     fi
-  done | sort -u
+  done | while read -r ip; do is_fake_ip "$ip" || echo "$ip"; done | sort -u
 }
 # Адреса Cloudflare в таблице серверов открыли бы напрямую и chatgpt.com, и другие сайты за
 # тем же CDN (например, адрес загрузки XHTTP за CDN). Такие адреса не пропускаем.
@@ -171,14 +201,34 @@ disarm() {
   rm -f "$TOKEN"
 }
 
-# адреса серверов из конфигов OneXraySE и OneXray из App Store (копятся в servers.txt).
-# Happ и incy конфиг не показывают: их узлы приходят из подписки (ks subscription).
+# адреса серверов из конфигов OneXraySE, OneXray из App Store и INCY (копятся в servers.txt).
+# Это только выбранный узел; Happ конфиг не показывает. Все узлы даёт подписка (ks subscription).
 onexray_servers() {
   local id
   for id in $(scutil --nc list 2>/dev/null | awk '/\[VPN:net\.yuandev\.onexray(\.se)?\]/ {for (i = 1; i <= NF; i++) if ($i ~ /^[0-9A-F-]{36}$/) print $i}'); do
   scutil --nc show "$id" 2>/dev/null | sed -n 's/.*request : <data> 0x//p' | xxd -r -p 2>/dev/null \
     | grep -oE 'address[\\"]+:[\\"]+[A-Za-z0-9.:-]+' | sed -E 's/.*[\\"]//' \
     | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$|:.*:|^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$'
+  done
+  # INCY: xray_config открытым текстом в профиле. Берём только адреса серверов прокси-outbound'ов
+  # (vnext/servers/address), а не любые поля "address": иначе в исключения попал бы, например, DNS.
+  local cfg i j proto a
+  for id in $(scutil --nc list 2>/dev/null | awk '/\[VPN:llc\.itdev\.incy\]/ {for (i = 1; i <= NF; i++) if ($i ~ /^[0-9A-F-]{36}$/) print $i}'); do
+    cfg=$(mktemp "${TMPDIR:-/tmp}/ks-incy.XXXXXX") || continue
+    scutil --nc show "$id" 2>/dev/null | sed -n 's/^ *xray_config : //p' > "$cfg"
+    i=0
+    while proto=$(plutil -extract "outbounds.$i.protocol" raw -o - "$cfg" 2>/dev/null); do
+      case "$proto" in
+        vless|vmess|trojan|shadowsocks|hysteria|hysteria2|tuic|socks|http)
+          for j in 0 1 2 3; do
+            plutil -extract "outbounds.$i.settings.vnext.$j.address" raw -o - "$cfg" 2>/dev/null; echo
+            plutil -extract "outbounds.$i.settings.servers.$j.address" raw -o - "$cfg" 2>/dev/null; echo
+          done
+          plutil -extract "outbounds.$i.settings.address" raw -o - "$cfg" 2>/dev/null; echo;;
+      esac
+      i=$((i + 1)); [ "$i" -lt 32 ] || break
+    done | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$|:.*:|^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$'
+    rm -f "$cfg"
   done
 }
 
@@ -291,12 +341,17 @@ cmd_check() {   # LaunchDaemon, каждые 15 секунд
   return 0   # служба смотрит на код выхода: «не пора обновлять» не ошибка
 }
 
-# Узлы подписки: ks сам скачивает подписку (как v2rayN, тогда приходят ссылки, а не полные
+# Узлы подписки (по умолчанию раз в час, ks subscription interval): ks сам скачивает подписку (как v2rayN, тогда приходят ссылки, а не полные
 # конфиги), берёт адреса серверов и пропускает к ним программы напрямую. Тогда OneXraySE
 # может тестировать скорость любого узла и подключаться с первого раза при включённом ks.
+sub_hours() {
+  local h; h=$(cat "$SUBHOURS" 2>/dev/null | tr -cd 0-9)
+  [ -n "$h" ] && h=$((10#$h))
+  if [ -n "$h" ] && [ "$h" -ge 1 ] && [ "$h" -le 168 ]; then echo "$h"; else echo 1; fi
+}
 sub_due() {
   [ -s "$SUBURL" ] || return 1
-  [ -n "$(find "$SUBHOSTS" -mmin -720 2>/dev/null)" ] && return 1
+  [ -n "$(find "$SUBHOSTS" -mmin -$(( $(sub_hours) * 60 )) 2>/dev/null)" ] && return 1
   [ -n "$(find "$RUN/ks.sub.try" -mmin -30 2>/dev/null)" ] && return 1
   touch "$RUN/ks.sub.try"
 }
@@ -328,15 +383,26 @@ update_subscription() {
 cmd_subscription() {
   case "${1:-status}" in
     set) need_root subscription set
-         local url; url=$(head -1 | tr -d '[:space:]')
-         case "$url" in https://*) ;; *) echo "Нужен https:// URL на stdin: pbpaste | sudo ks subscription set"; return 1;; esac
+         # URL на stdin или в файле (так его передаёт приложение, не показывая в списке процессов)
+         local url; if [ -n "${2:-}" ]; then url=$(head -1 "$2" 2>/dev/null | tr -d '[:space:]'); else url=$(head -1 | tr -d '[:space:]'); fi
+         case "$url" in https://*) ;; *) echo "Нужен https:// URL: pbpaste | sudo ks subscription set"; return 1;; esac
          ( umask 077; printf '%s\n' "$url" > "$SUBURL" ); chmod 600 "$SUBURL"
          update_subscription;;
     refresh) need_root subscription refresh; update_subscription;;
     clear) need_root subscription clear; rm -f "$SUBURL" "$SUBHOSTS"; armed && refresh_direct; echo "URL подписки удалён";;
-    status) if [ -e "$SUBURL" ]; then echo "URL задан"; else echo "URL не задан"; fi
-            [ -s "$SUBHOSTS" ] && echo "Серверов: $(wc -l < "$SUBHOSTS" | tr -d ' '), обновлено $(stat -f '%Sm' "$SUBHOSTS")";;
-    *) echo "ks subscription [status|set|refresh|clear]"; return 1;;
+    interval) need_root subscription interval
+         case "${2:-}" in ''|*[!0-9]*) echo "ks subscription interval <часов 1..168>"; return 1;; esac
+         [ "$((10#$2))" -ge 1 ] && [ "$((10#$2))" -le 168 ] || { echo "Интервал от 1 до 168 часов"; return 1; }
+         local h=$((10#$2)); echo "$h" > "$SUBHOURS"; chmod 644 "$SUBHOURS"; echo "Подписка обновляется раз в $h ч";;
+    status) if [ "${2:-}" = --json ]; then
+              local n=0 t=0; [ -s "$SUBHOSTS" ] && { n=$(wc -l < "$SUBHOSTS" | tr -d ' '); t=$(stat -f %m "$SUBHOSTS"); }
+              printf '{"url":%s,"servers":%s,"updated":%s,"hours":%s}\n' "$([ -e "$SUBURL" ] && echo true || echo false)" "$n" "$t" "$(sub_hours)"
+              return 0
+            fi
+            if [ -e "$SUBURL" ]; then echo "URL задан"; else echo "URL не задан"; fi
+            [ -s "$SUBHOSTS" ] && echo "Серверов: $(wc -l < "$SUBHOSTS" | tr -d ' '), обновлено $(stat -f '%Sm' "$SUBHOSTS")"
+            echo "Обновление: раз в $(sub_hours) ч";;
+    *) echo "ks subscription [status [--json]|set [файл]|refresh|clear|interval <ч>]"; return 1;;
   esac
 }
 
@@ -756,7 +822,7 @@ cmd_uninstall() {
 
 usage() {
   cat <<EOF
-ks: kill switch для VPN на Xray (Happ, OneXray, OneXraySE)
+ks: kill switch для VPN на Xray (Happ, INCY, OneXray, OneXraySE)
 
   ks status [--json]      состояние (с sudo подробнее; --json для программ)
   ks test                 проверка утечек (без sudo; полная проверка при выключенном VPN)
@@ -769,6 +835,7 @@ ks: kill switch для VPN на Xray (Happ, OneXray, OneXraySE)
   sudo ks strict on|off   запретить / разрешить RU и адреса серверов без VPN
   pbpaste | sudo ks subscription set   URL подписки: узлы будут доступны напрямую (тест скорости без VPN)
   sudo ks subscription refresh|clear   обновить / удалить; ks subscription: статус
+  sudo ks subscription interval 2      обновлять подписку раз в 2 ч (1..168, по умолчанию 1)
   ks direct               список прямых исключений
   sudo ks direct add X    добавить домен или IP напрямую (например свой сервер подписки)
   sudo ks direct del X    убрать
@@ -790,7 +857,7 @@ if is_root && [ "${KS_LOCK_HELD:-}" != 1 ]; then
       result=$?
       [ "$result" -ne 75 ] || echo "Фоновое обновление ещё занято. Повтори Turn On после его завершения."
       exit "$result";;
-    off\ *|pause\ *|strict\ *|dns-guard\ *|update-ru\ *|direct\ add|direct\ del|subscription\ set|subscription\ refresh|subscription\ clear|install\ *|trial\ *|keep\ *|diag\ *|uninstall\ *)
+    off\ *|pause\ *|strict\ *|dns-guard\ *|update-ru\ *|direct\ add|direct\ del|subscription\ set|subscription\ refresh|subscription\ clear|subscription\ interval|install\ *|trial\ *|keep\ *|diag\ *|uninstall\ *)
       export KS_LOCK_HELD=1; exec lockf -k "$LOCK" /bin/bash "$0" "$@";;
   esac
 fi

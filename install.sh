@@ -35,7 +35,7 @@ codesign --verify --deep --strict "$TMP/x/$APP" 2>/dev/null || fail "подпи�
 DEST="${AIKS_DEST:-/Applications}"
 [ -w "$DEST" ] || fail "нет прав на запись в $DEST. Войдите под администратором или распакуйте .zip вручную."
 if [ -d "/Library/$APP" ]; then
-  echo "Уже установлена системная копия /Library/$APP: обновляйте её из исходников (app/build.sh --system)."
+  echo "Уже установлена системная копия /Library/$APP. Версия 1.1 и новее обновляется сама (Settings → About → Check for Updates), версия 1.0: из исходников, app/build.sh --system."
   exit 1
 fi
 
@@ -45,6 +45,9 @@ if pgrep -xq AIKillSwitch; then
 fi
 if [ -d "$DEST/$APP" ]; then mv "$DEST/$APP" "$TMP/old.app"; fi
 ditto "$TMP/x/$APP" "$DEST/$APP"
+# curl does not set the quarantine flag, so Gatekeeper does not ask. Clear it anyway in case
+# the archive was fetched another way.
+xattr -dr com.apple.quarantine "$DEST/$APP" 2>/dev/null || true
 
 if ! xcode-select -p >/dev/null 2>&1; then
   echo "Для проверок нужен Python из Command Line Tools: выполните xcode-select --install"
@@ -53,4 +56,4 @@ fi
 say "Готово. Открываю AI Kill Switch."
 [ -n "${AIKS_NO_OPEN:-}" ] || open "$DEST/$APP"
 echo "Дальше: щит в строке меню → Install Kill Switch…, проверьте сайты и нажмите Keep Protection."
-echo "Если пользуетесь Happ: скопируйте ссылку подписки и выполните  pbpaste | sudo ks subscription set"
+echo "Пользуетесь Happ, INCY или OneXray из App Store: Settings → VPN → Subscription, вставьте ссылку подписки."

@@ -1,5 +1,5 @@
 // Entry point. Everything else: App.swift (menu bar, dialogs, Orca), Store.swift (state),
-// Views.swift (SwiftUI popover and settings), Core.swift (scripts, kill switch, parsing).
+// Views.swift (popover), Settings.swift, Updater.swift, Core.swift (scripts, kill switch, parsing).
 //   AIKillSwitch --snapshot <dir>   render the popover, settings and docs to PNG (light and dark), then exit
 import Cocoa
 import SwiftUI
@@ -26,6 +26,8 @@ if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
     let store = Store(live: false)
     store.refreshAll()
     store.refreshDirect()
+    store.refreshSubscription()
+    store.refreshAppSettings()
     // Let the async reads finish before laying out the native controls.
     DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
         do {
@@ -34,7 +36,10 @@ if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
             for (name, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
                 let views: [(String, AnyView)] = [
                     ("popover", AnyView(PopoverView(store: store, actions: noop))),
-                    ("settings", AnyView(SettingsContent(store: store).frame(width: 712))),
+                    ("settings", AnyView(SettingsTab(store: store, tab: "protection").padding(16).frame(width: 560))),
+                    ("settings-vpn", AnyView(SettingsTab(store: store, tab: "vpn").padding(16).frame(width: 560))),
+                    ("settings-monitoring", AnyView(SettingsTab(store: store, tab: "monitoring").padding(16).frame(width: 560))),
+                    ("settings-about", AnyView(SettingsTab(store: store, tab: "about").padding(16).frame(width: 560))),
                     ("docs", AnyView(DocsView(blocks: DocBlock.parse(
                         DocsWindow.manualURL.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""), scrolls: false).frame(width: 680))),
                 ]

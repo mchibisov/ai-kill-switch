@@ -1,0 +1,4 @@
+{
+  "en": "Tabs in Settings with recommended values and Restore Defaults. Subscription link, refresh interval and custom monitoring intervals right in Settings. INCY support with AI routing check. Fix: server pings and subscription updates broke after a client with FakeDNS (INCY) was connected. Built-in update check. Global keyboard shortcuts removed.",
+  "ru": "Вкладки в настройках с рекомендованными значениями и кнопкой Restore Defaults. Ссылка подписки, интервал её обновления и свои интервалы мониторинга прямо в настройках. Поддержка INCY с проверкой маршрутов AI. Исправлено: пинги серверов и обновление подписки ломались после подключения клиента с FakeDNS (INCY). Встроенная проверка обновлений. Глобальные горячие клавиши убраны."
+}

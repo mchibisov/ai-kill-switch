@@ -4,17 +4,40 @@ import Combine
 import ServiceManagement
 import UserNotifications
 
-enum CheckInterval: Int, Identifiable {
-    case off = 0, one = 1, two = 2, five = 5, fifteen = 15, hour = 60, sixHours = 360
-    var id: Int { rawValue }
-    var label: String {
-        if self == .off { return "Off" }
-        if rawValue >= 60 { return "\(rawValue / 60) h" }
-        return "\(rawValue) min"
+/// Interval presets in minutes (0 = off). Settings also accept a custom number of minutes.
+enum Intervals {
+    static let monitoring = [0, 1, 2, 5, 15]
+    static let protection = [0, 15, 60, 360]
+    static let subscriptionHours = [1, 2, 6, 12, 24]
+    static func label(minutes m: Int) -> String {
+        if m == 0 { return "Off" }
+        if m >= 60, m % 60 == 0 { return "\(m / 60) h" }
+        return "\(m) min"
     }
-    var seconds: TimeInterval { TimeInterval(rawValue * 60) }
-    static let monitoring: [Self] = [.off, .one, .two, .five, .fifteen]
-    static let protection: [Self] = [.off, .fifteen, .hour, .sixHours]
+}
+
+/// Recommended values: new installs start with them, Restore Defaults returns to them, and
+/// Settings shows "Recommended: …" next to any option that differs.
+enum Defaults {
+    static let aiMinutes = 1
+    static let vpnMinutes = 5
+    static let checkMinutes = 60
+    static let alerts: Set<MonitorAlert> = [.bypass, .configuration]
+    static let autoCleanOrphans = true
+    static let launchAtLogin = true
+    static let autoUpdate = true
+    static let subscriptionHours = 1
+    static let allowRussianSites = true
+    static let dnsGuard = false
+}
+
+struct SubscriptionInfo {
+    var loaded = false
+    var urlSet = false
+    var servers = 0
+    var updated: Date?
+    var hours = Defaults.subscriptionHours
+    var error: String?
 }
 
 enum MonitorAlert: String, CaseIterable, Identifiable {
@@ -22,9 +45,16 @@ enum MonitorAlert: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .leftovers: return "AI processes remain after apps quit"
-        case .bypass: return "Connection bypasses the VPN"
-        case .configuration: return "VPN configuration warning"
+        case .leftovers: return "AI processes left after quitting"
+        case .bypass: return "AI connects around the VPN"
+        case .configuration: return "Unsafe VPN client rules"
+        }
+    }
+    var hint: String {
+        switch self {
+        case .leftovers: return "After you quit an AI app, some of its helpers keep running and can reach the internet."
+        case .bypass: return "An AI app has a connection outside the VPN. With the kill switch on this should never happen."
+        case .configuration: return "The VPN client’s rules send an AI site directly, without the VPN (INCY, OneXray, OneXraySE)."
         }
     }
 }
@@ -44,7 +74,8 @@ final class Store: ObservableObject {
     @Published private(set) var directListError: String?
     @Published private(set) var commandError: String?
     @Published var directInput = ""
-    @Published var subscriptionStatus = ""
+    @Published var subscription = SubscriptionInfo()
+    @Published var subscriptionInput = ""
     @Published private(set) var checkResult: ScriptResult?
     @Published private(set) var checkDate: Date?
     @Published private(set) var checking = false
@@ -54,27 +85,40 @@ final class Store: ObservableObject {
     var canRegisterGuard: Bool { Bundle.main.bundleURL.resolvingSymlinksInPath().path == "/Library/AI Kill Switch.app" }
     @Published private(set) var loginError: String?
     @Published private(set) var notificationsDenied = false
-    @Published var turnOffShortcutAvailable = true
 
-    @Published var aiInterval: CheckInterval {
+    @Published var aiMinutes: Int {
         didSet {
-            defaults.set(aiInterval.rawValue, forKey: "aiInterval")
+            defaults.set(aiMinutes, forKey: "aiInterval")
             scheduleAI()
         }
     }
-    @Published var vpnInterval: CheckInterval {
+    @Published var vpnMinutes: Int {
         didSet {
-            defaults.set(vpnInterval.rawValue, forKey: "vpnInterval")
+            defaults.set(vpnMinutes, forKey: "vpnInterval")
             scheduleVPN()
         }
     }
-    @Published var checkInterval: CheckInterval {
+    @Published var checkMinutes: Int {
         didSet {
-            defaults.set(checkInterval.rawValue, forKey: "checkInterval")
+            defaults.set(checkMinutes, forKey: "checkInterval")
             scheduleCheck()
-            if checkInterval != .off { requestNotifications() }
+            if checkMinutes != 0 { requestNotifications() }
         }
     }
+    @Published var autoUpdate: Bool {
+        didSet { defaults.set(autoUpdate, forKey: "autoUpdateCheck") }
+    }
+    @Published var update: UpdateManifest?
+    @Published var updateText = ""
+    @Published var updateBusy = false
+    /// One-time "Star on GitHub" card after the first installation of the kill switch.
+    @Published var showStarOffer = false
+    @Published var subscriptionHintDismissed: Bool {
+        didSet { defaults.set(subscriptionHintDismissed, forKey: "subscriptionHintDismissed") }
+    }
+    @Published var settingsTab = "protection"
+    var onCheckUpdates: (() -> Void)?
+    var onInstallUpdate: (() -> Void)?
     /// Quietly remove orphaned helpers of AI apps that are already closed (PPID 1), when no AI app runs.
     /// CLI daemons are not touched: another terminal may still be using them.
     @Published var autoCleanOrphans: Bool {
@@ -105,17 +149,20 @@ final class Store: ObservableObject {
     init(defaults: UserDefaults = .standard, live: Bool = true) {
         self.defaults = defaults
         self.live = live
-        func interval(_ key: String, _ allowed: [CheckInterval], _ fallback: CheckInterval) -> CheckInterval {
-            guard let raw = defaults.object(forKey: key) as? Int,
-                  let value = CheckInterval(rawValue: raw), allowed.contains(value) else { return fallback }
-            return value
+        func minutes(_ key: String, _ fallback: Int) -> Int {
+            guard let raw = defaults.object(forKey: key) as? Int, (0...1440).contains(raw) else { return fallback }
+            return raw
         }
-        aiInterval = interval("aiInterval", CheckInterval.monitoring, .two)
-        vpnInterval = interval("vpnInterval", CheckInterval.monitoring, .five)
-        checkInterval = interval("checkInterval", CheckInterval.protection, .off)
-        autoCleanOrphans = defaults.object(forKey: "autoCleanOrphans") as? Bool ?? true
-        alerts = Set((defaults.stringArray(forKey: "monitorAlerts") ?? []).compactMap(MonitorAlert.init(rawValue:)))
+        aiMinutes = minutes("aiInterval", Defaults.aiMinutes)
+        vpnMinutes = minutes("vpnInterval", Defaults.vpnMinutes)
+        checkMinutes = minutes("checkInterval", Defaults.checkMinutes)
+        autoCleanOrphans = defaults.object(forKey: "autoCleanOrphans") as? Bool ?? Defaults.autoCleanOrphans
+        autoUpdate = defaults.object(forKey: "autoUpdateCheck") as? Bool ?? Defaults.autoUpdate
+        subscriptionHintDismissed = defaults.bool(forKey: "subscriptionHintDismissed")
+        alerts = defaults.stringArray(forKey: "monitorAlerts").map { Set($0.compactMap(MonitorAlert.init(rawValue:))) } ?? Defaults.alerts
         guard live else { return }
+        // Default alerts are on: ask macOS once so they can actually show (no prompt if already decided).
+        if !alerts.isEmpty || checkMinutes != 0 { requestNotifications() }
         Publishers.CombineLatest4($ks.map { $0.state }, $aiTotal, $direct, $vpn.map { $0.warnings.count })
             .removeDuplicates { $0 == $1 }
             .sink { [weak self] _ in DispatchQueue.main.async { self?.onIconChange?() } }
@@ -138,22 +185,25 @@ final class Store: ObservableObject {
 
     private func scheduleAI() {
         aiTimer?.invalidate()
-        aiTimer = timer(aiInterval.seconds) { $0.refreshAI() }
+        aiTimer = timer(TimeInterval(aiMinutes * 60)) { $0.refreshAI() }
     }
 
     private func scheduleVPN() {
         vpnTimer?.invalidate()
-        vpnTimer = timer(vpnInterval.seconds) { $0.refreshVPN() }
+        vpnTimer = timer(TimeInterval(vpnMinutes * 60)) { $0.refreshVPN() }
     }
 
     private func scheduleCheck() {
         checkTimer?.invalidate()
-        checkTimer = timer(checkInterval.seconds) { $0.checkProtection(automatic: true) }
+        checkTimer = timer(TimeInterval(checkMinutes * 60)) { $0.checkProtection(automatic: true) }
     }
 
     func setPopoverOpen(_ open: Bool) {
         popoverOpen = open
-        if open { refreshAll() }
+        if open {
+            refreshAll()
+            refreshSubscription()
+        }
         updateFastTimer()
     }
 
@@ -269,10 +319,20 @@ final class Store: ObservableObject {
               label: allowed ? "Allowing Russian networks" : "Enabling strict mode")
     }
 
-    /// `ks subscription` status: whether a URL is set and how many server addresses were found.
+    /// `ks subscription status --json`: whether a URL is set, server count, refresh interval.
     func refreshSubscription() {
-        runTool(KillSwitch.path, ["subscription"]) { [weak self] r in
-            self?.subscriptionStatus = r.code == 0 ? r.output.trimmingCharacters(in: .whitespacesAndNewlines) : "Unavailable (update ks)"
+        runTool(KillSwitch.path, ["subscription", "status", "--json"]) { [weak self] r in
+            guard let self else { return }
+            var info = SubscriptionInfo(loaded: true)
+            if let j = r.json {
+                info.urlSet = j["url"] as? Bool ?? false
+                info.servers = j["servers"] as? Int ?? 0
+                if let t = j["updated"] as? Double, t > 0 { info.updated = Date(timeIntervalSince1970: t) }
+                info.hours = j["hours"] as? Int ?? Defaults.subscriptionHours
+            } else {
+                info.error = r.code == -1 ? "Kill switch is not installed" : "Update the kill switch to manage the subscription here"
+            }
+            self.subscription = info
         }
     }
 
@@ -280,6 +340,64 @@ final class Store: ObservableObject {
         runKS(["subscription", "refresh"], authorization: .passwordless, label: "Updating subscription servers") { [weak self] in
             self?.refreshSubscription()
         }
+    }
+
+    /// The URL goes to ks through a private temporary file, not the command line.
+    func setSubscriptionURL(_ url: String) {
+        let value = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard value.hasPrefix("https://"), !value.contains(where: \.isWhitespace) else {
+            commandError = "Paste the subscription link that starts with https://"
+            return
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("ks-subscription-\(UUID().uuidString)")
+        guard FileManager.default.createFile(atPath: file.path, contents: Data((value + "\n").utf8),
+                                             attributes: [.posixPermissions: 0o600]) else {
+            commandError = "Could not prepare the subscription link"
+            return
+        }
+        runKS(["subscription", "set", file.path], authorization: .administrator, label: "Saving the subscription",
+              removing: file) { [weak self] in
+            self?.subscriptionInput = ""
+            self?.refreshSubscription()
+        }
+    }
+
+    func clearSubscription() {
+        runKS(["subscription", "clear"], authorization: .administrator, label: "Removing the subscription") { [weak self] in
+            self?.refreshSubscription()
+        }
+    }
+
+    func setSubscriptionHours(_ hours: Int) {
+        guard (1...168).contains(hours), hours != subscription.hours else { return }
+        runKS(["subscription", "interval", String(hours)], authorization: .administrator,
+              label: "Changing the subscription refresh interval") { [weak self] in
+            self?.refreshSubscription()
+        }
+    }
+
+    /// The connected client reaches its servers as your user, so the kill switch needs the
+    /// subscription to let it ping and switch servers. OneXraySE runs as root and needs nothing.
+    var needsSubscriptionHint: Bool {
+        guard ks.state == .on || ks.state == .paused, subscription.loaded, !subscription.urlSet,
+              subscription.error == nil, !subscriptionHintDismissed,
+              let client = ks.vpnClient?.lowercased() else { return false }
+        return client != "onexrayse"
+    }
+
+    /// App settings back to the recommended values. Kill switch options (Russian sites, DNS
+    /// ports, subscription interval) need an administrator and keep their values.
+    func restoreDefaults() {
+        aiMinutes = Defaults.aiMinutes
+        vpnMinutes = Defaults.vpnMinutes
+        checkMinutes = Defaults.checkMinutes
+        autoCleanOrphans = Defaults.autoCleanOrphans
+        autoUpdate = Defaults.autoUpdate
+        alerts = Defaults.alerts
+        defaults.set(alerts.map(\.rawValue), forKey: "monitorAlerts")
+        requestNotifications()
+        setLaunchAtLogin(Defaults.launchAtLogin)
+        flash("Defaults restored")
     }
 
     func updateRussianNetworks() {
@@ -320,11 +438,14 @@ final class Store: ObservableObject {
         }
     }
 
-    private func runKS(_ args: [String], authorization: KillSwitch.Authorization, label: String, success: (() -> Void)? = nil) {
-        guard working == nil, !checking else { return }
+    private func runKS(_ args: [String], authorization: KillSwitch.Authorization, label: String,
+                       removing file: URL? = nil, success: (() -> Void)? = nil) {
+        let cleanup = { if let file { try? FileManager.default.removeItem(at: file) } }
+        guard working == nil, !checking else { cleanup(); return }
         working = label
         commandError = nil
         KillSwitch.run(args, authorization: authorization) { [weak self] code, output in
+            cleanup()
             guard let self else { return }
             if code == 0 {
                 success?()
@@ -345,7 +466,10 @@ final class Store: ObservableObject {
         commandError = nil
         KillSwitch.installFromBundle { [weak self] code, output in
             guard let self else { return }
-            if code == 0 { self.flash("Installed. Check your sites, then press Keep Protection") }
+            if code == 0 {
+                self.flash("Installed. Check your sites, then press Keep Protection")
+                self.refreshSubscription()
+            }
             else {
                 let line = output.split(separator: "\n").last.map(String.init) ?? "Exit status \(code)"
                 self.commandError = line
@@ -387,7 +511,7 @@ final class Store: ObservableObject {
             self.checkResult = r
             self.checkDate = Date()
             self.checking = false
-            if automatic, self.checkInterval != .off, r.code != 0 {
+            if automatic, self.checkMinutes != 0, r.code != 0 {
                 let detail = r.output.split(separator: "\n").last.map(String.init) ?? "Exit status \(r.code)"
                 self.notify("Kill switch check failed", detail)
             }
@@ -455,6 +579,11 @@ final class Store: ObservableObject {
         notifications.requestAuthorization(options: [.alert, .sound]) { [weak self] allowed, _ in
             DispatchQueue.main.async { self?.notificationsDenied = !allowed }
         }
+    }
+
+    /// A new version found by the daily check; silent when notifications are not allowed.
+    func notifyUpdate(_ m: UpdateManifest) {
+        notify("AI Kill Switch \(m.version) is available", m.notes.isEmpty ? "Open Settings › About to install it." : m.notes)
     }
 
     private func notify(_ title: String, _ message: String) {

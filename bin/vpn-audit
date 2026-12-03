@@ -47,7 +47,11 @@ GEODATA_BY_BUNDLE = {
 BUNDLED_GEODATA = GEODATA_BY_BUNDLE["net.yuandev.onexray.se"]
 # OneXraySE (system extension) and OneXray from the App Store share the config format.
 ONEXRAY_PROFILE = re.compile(r"\[VPN:net\.yuandev\.onexray(?:\.se)?\]")
+# INCY keeps its whole Xray config in plain text in the VPN profile (xray_config).
+INCY_BUNDLE = "llc.itdev.incy"
+AUDITABLE = set(GEODATA_BY_BUNDLE) | {INCY_BUNDLE}
 TUN_NET = ipaddress.ip_network("198.18.0.0/15")
+FAKE_DNS_NETS = [ipaddress.ip_network(n) for n in ("198.18.0.0/15", "240.0.0.0/4", "fc00::/7")]
 RU_LIST = "/etc/ks/ru.txt"
 
 
@@ -64,12 +68,14 @@ def connected_client():
             name = re.search(r'"([^"]*)"', line)
             bundle = re.search(r"\[VPN:([^\]]+)\]", line)
             found.append((name.group(1) if name else "VPN", bundle.group(1) if bundle else ""))
-    onexray = [f for f in found if f[1] in GEODATA_BY_BUNDLE]
-    return (onexray or found or [(None, None)])[0]
+    auditable = [f for f in found if f[1] in AUDITABLE]
+    return (auditable or found or [(None, None)])[0]
 
 
 def tunnel_request():
-    """The JSON OneXray or OneXraySE handed to its tunnel, or (None, reason)."""
+    """The JSON OneXray or OneXraySE handed to its tunnel (or INCY's config), or (None, reason)."""
+    if connected_client()[1] == INCY_BUNDLE:
+        return incy_request()
     lst = sh("scutil", "--nc", "list")
     profiles = [line for line in lst.splitlines() if ONEXRAY_PROFILE.search(line)]
     if not profiles:
@@ -88,6 +94,30 @@ def tunnel_request():
         return json.loads(bytes.fromhex(m.group(1))), None
     except ValueError:
         return None, "could not parse the OneXray config"
+
+
+def incy_request():
+    """INCY's active config in the same shape audit() reads, or (None, reason)."""
+    line = next((l for l in sh("scutil", "--nc", "list").splitlines()
+                 if f"[VPN:{INCY_BUNDLE}]" in l and "(Connected)" in l), None)
+    if not line:
+        return None, "INCY is not connected"
+    uid = re.search(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", line)
+    show = sh("scutil", "--nc", "show", uid.group()) if uid else ""
+    fields = dict(m.groups() for m in re.finditer(r"^\s*(\w+) : (.*)$", show, re.M))
+    try:
+        xray = json.loads(fields["xray_config"])
+        gateway = next((i.get("settings", {}).get("gateway", [""])[0] for i in xray.get("inbounds", [])
+                        if i.get("protocol") == "tun"), "")
+    except (KeyError, ValueError, AttributeError, IndexError):
+        return None, "could not read the INCY config"
+    return {
+        "tun": {"includeAllNetworks": fields.get("killSwitch") == "TRUE", "tunIPv4": gateway.split("/")[0],
+                "onDemandEnabled": fields.get("OnDemandEnabled") == "TRUE", "tunDnsIPv4": fields.get("vpnDns", "")},
+        "metadataJson": json.dumps({"profile": {"name": xray.get("remarks", ""), "type": "incy"}}),
+        "coreInvokeText": json.dumps({"payload": {"xrayJson": json.dumps(xray)}}),
+        "client": "INCY",
+    }, None
 
 
 def all_match(values):
@@ -184,7 +214,18 @@ class GeoData:
         self.files = {}
         self.categories = {}
 
+    # "private" means the same in every GeoData build (reserved networks, local names), so it is
+    # known even without the client's files.
+    PRIVATE_NETS = [ipaddress.ip_network(n) for n in (
+        "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+        "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15",
+        "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3", "::/127", "fc00::/7", "fe80::/10", "ff00::/8")]
+    PRIVATE_DOMAINS = [("regexp", r"^[^.]+$", set())] + [
+        ("domain", d, set()) for d in ("local", "localhost", "lan", "internal", "home.arpa", "localdomain", "intranet")]
+
     def entries(self, filename, code, is_ip=False):
+        if code.lower() == "private" and (not self.directory or not filename):
+            return self.PRIVATE_NETS if is_ip else self.PRIVATE_DOMAINS
         if not self.directory or not filename or Path(filename).name != filename:
             return None
         key = (filename, code.upper(), is_ip)
@@ -458,9 +499,12 @@ def system_addresses(host):
     found = []
     for item in resolve(host):
         try:
-            found.append(ipaddress.ip_address(item.split("%")[0]))
+            ip = ipaddress.ip_address(item.split("%")[0])
         except ValueError:
-            pass
+            continue
+        # FakeDNS answers (INCY, sing-box, Clash) say nothing about the real address.
+        if not any(ip in net for net in FAKE_DNS_NETS if net.version == ip.version):
+            found.append(ip)
     return tuple(found) or None
 
 
@@ -556,7 +600,7 @@ def audit(geodata=None, system_dns=False):
     warnings = []
 
     if not tun.get("includeAllNetworks"):
-        warnings.append("Capture all traffic is OFF in OneXray")
+        warnings.append("Kill Switch is OFF in INCY" if req.get("client") == "INCY" else "Capture all traffic is OFF in OneXray")
     tun_ip = tun.get("tunIPv4", "")
     try:
         if ipaddress.ip_address(tun_ip) not in TUN_NET:
@@ -578,7 +622,9 @@ def audit(geodata=None, system_dns=False):
             warnings.append(f"{host} has a DIRECT route via {why}")
         elif status == "unknown":
             unknown.append(host)
-    if unknown:
+    # INCY's GeoData is sandboxed: rules that need it stay unverified by design. They are listed
+    # (ai_routes) but not raised as a warning; the kill switch still blocks non-Russian direct routes.
+    if unknown and req.get("client") != "INCY":
         examples = ", ".join(unknown[:3])
         count = len(unknown)
         noun = "host" if count == 1 else "hosts"
@@ -648,8 +694,8 @@ def main():
     parser.add_argument("--geodata-dir", type=Path, help="verified snapshot of the GeoData loaded by the running tunnel")
     args = parser.parse_args()
     client, bundle = connected_client()
-    if client and bundle not in GEODATA_BY_BUNDLE:
-        # Happ, incy and others do not expose their Xray config: only the exit can be checked.
+    if client and bundle not in AUDITABLE:
+        # Happ and others do not expose their Xray config: only the exit can be checked.
         result = {"warnings": []}
         if args.exit:
             result = exit_check()
@@ -669,8 +715,11 @@ def main():
                 print(f"  ! {warning}")
         # Without --exit nothing was checked: exit 2 like any unreadable config.
         raise SystemExit(2 if not args.exit else (1 if result["warnings"] else 0))
-    bundled = GEODATA_BY_BUNDLE.get(bundle or "", BUNDLED_GEODATA)
-    geodir = args.geodata_dir or (bundled if bundled.is_dir() and not args.exact else None)
+    # INCY's GeoData lives in its sandbox: never stand in another client's files for it.
+    bundled = GEODATA_BY_BUNDLE.get(bundle or "") if bundle != INCY_BUNDLE else None
+    if bundled is None and bundle != INCY_BUNDLE:
+        bundled = BUNDLED_GEODATA
+    geodir = args.geodata_dir or (bundled if bundled and bundled.is_dir() and not args.exact else None)
     r = audit(GeoData(geodir), system_dns=not args.exact)
     r["client"] = client or ""
     r["routing_available"] = not r.get("error")
