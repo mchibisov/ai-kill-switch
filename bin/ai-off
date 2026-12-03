@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""ai-off: shut down all AI clients cleanly, keeping their sessions.
+
+  ai-off --plan        what is running and what is busy (JSON, changes nothing)
+  ai-off               shut everything down; refuse (exit 2) if something is busy
+  ai-off --force       shut down even if an agent is working
+  ai-off --only orca   Orca only (sleep and quit) + daemon cleanup
+  ai-off --cleanup     only CLI daemons and orphaned helpers of closed apps
+  ai-off --kill        like --force, then force-quit (SIGTERM, then SIGKILL) whatever did not quit
+  ai-off --orphans     only helpers of closed apps left with PPID 1 (safe, used by the app when idle)
+  ai-off --kill-left   force-quit what is left after a normal run (apps that hung, orphans)
+
+Order: Orca sleeps every workspace (sessions are kept for resume) and quits,
+desktop apps quit normally (like Cmd+Q), CLI daemons stop via their own commands,
+leftovers (crashpad, Computer Use) get SIGTERM by exact path.
+Agents started by hand in a plain terminal are never touched, only reported.
+"""
+import importlib.machinery
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+HOME = os.path.expanduser("~")
+check_ai = importlib.machinery.SourceFileLoader("check_ai", os.path.join(HERE, "check-ai")).load_module()
+
+APPS = [  # (name, bundle id, bundle path)
+    ("Orca", "com.stablyai.orca", "/Applications/Orca.app"),
+    ("Claude Desktop", "com.anthropic.claudefordesktop", "/Applications/Claude.app"),
+    ("ChatGPT / Codex", "com.openai.codex", "/Applications/ChatGPT.app"),
+    ("OpenCode Desktop", "ai.opencode.desktop", "/Applications/OpenCode.app"),
+    ("Kilo Desktop", "ai.kilo.desktop", "/Applications/Kilo.app"),
+    ("Antigravity", "com.google.antigravity", "/Applications/Antigravity.app"),
+    ("Cursor", "com.todesktop.230313mzl4w4u92", "/Applications/Cursor.app"),
+    ("Windsurf", "com.exafunction.windsurf", "/Applications/Windsurf.app"),
+    ("LM Studio", "ai.elementlabs.lmstudio", "/Applications/LM Studio.app"),
+    ("Ollama", "com.electron.ollama", "/Applications/Ollama.app"),
+]
+# Helpers that outlive their app (PPID 1). Removed only when the app is closed.
+LEFTOVERS = [
+    ("/Applications/Claude.app/", "/Applications/Claude.app"),
+    ("/Applications/ChatGPT.app/", "/Applications/ChatGPT.app"),
+    (HOME + "/.codex/computer-use/", "/Applications/ChatGPT.app"),
+    (HOME + "/Library/Application Support/Codex/", "/Applications/ChatGPT.app"),
+    ("/Applications/OpenCode.app/", "/Applications/OpenCode.app"),
+    ("/Applications/Kilo.app/", "/Applications/Kilo.app"),
+    ("/Applications/Antigravity.app/", "/Applications/Antigravity.app"),
+    (HOME + "/.gemini/antigravity/", "/Applications/Antigravity.app"),
+    ("/Applications/Cursor.app/", "/Applications/Cursor.app"),
+    ("/Applications/Windsurf.app/", "/Applications/Windsurf.app"),
+    (HOME + "/.cache/opencode/bin/opencode-pty/", None),
+]
+CODEX_LOOP = re.compile(r"/\.codex/packages/app-server-daemon/.*/codex app-server daemon pid-update-loop")
+CLI_AGENT = re.compile(r"(^|/)(claude|codex|opencode|kilo)( |$)|/claude/versions/|codex-darwin|/\.opencode/bin/|/\.kilo/bin/")
+BUSY_CPU = 15.0  # % CPU across the app process tree that counts as "busy"
+
+
+def sh(*cmd, timeout=30):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)
+
+
+def procs():
+    p = check_ai.load_processes()
+    for line in sh("ps", "-axo", "pid=,%cpu=")[1].splitlines():
+        f = line.split()
+        if len(f) == 2 and int(f[0]) in p:
+            p[int(f[0])]["cpu"] = float(f[1])
+    return p
+
+
+def tree(p, root):
+    kids, out, stack = {}, [], [root]
+    for pid, x in p.items():
+        kids.setdefault(x["ppid"], []).append(pid)
+    while stack:
+        cur = stack.pop()
+        out.append(cur)
+        stack.extend(kids.get(cur, []))
+    return out
+
+
+def app_pid(p, bundle):
+    main = f"{bundle}/Contents/MacOS/"
+    return next((pid for pid, x in p.items() if x["comm"].startswith(main) and x["ppid"] == 1), None)
+
+
+def orca_status():
+    code, out = sh(os.path.join(HERE, "orca-sleep-all"), "--status", timeout=60)
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        return {"ok": False, "error": out}
+
+
+def plan():
+    p = procs()
+    apps = []
+    for name, bid, bundle in APPS:
+        pid = app_pid(p, bundle)
+        if not pid:
+            continue
+        t = tree(p, pid)
+        item = {"name": name, "bundle_id": bid, "pid": pid,
+                "cpu": round(sum(p[x].get("cpu", 0) for x in t), 1),
+                "processes": len(t), "busy": False, "detail": ""}
+        if bid == "com.stablyai.orca":
+            st = orca_status()
+            live = st.get("live", [])
+            busy = [w for w in live if w.get("busy")]
+            item["busy"] = bool(busy)
+            item["workspaces"] = live
+            item["detail"] = ("working: " + ", ".join(w["name"] for w in busy)) if busy else (
+                f"live workspaces: {len(live)}" if live else "all asleep")
+        elif item["cpu"] >= BUSY_CPU:
+            item["busy"] = True
+            item["detail"] = f"{item['cpu']}% CPU, looks busy"
+        apps.append(item)
+    app_trees = set()
+    for a in apps:
+        app_trees.update(tree(p, a["pid"]))
+    terminal_agents = [
+        {"pid": pid, "cmd": check_ai.short_name(x)}
+        for pid, x in p.items()
+        if pid not in app_trees and CLI_AGENT.search(x["comm"] + " " + x["args"][:200])
+        and not CODEX_LOOP.search(x["args"]) and "serve --service" not in x["args"]
+        and "app-server" not in x["args"] and x["ppid"] != 1
+    ]
+    return {"apps": apps, "terminal_agents": terminal_agents,
+            "busy": any(a["busy"] for a in apps)}
+
+
+def wait_gone(pid, seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def quit_app(item):
+    sh("osascript", "-e", f'tell application id "{item["bundle_id"]}" to quit', timeout=20)
+    return wait_gone(item["pid"], 20)
+
+
+def term(pids, hard=False):
+    """SIGTERM, wait 5 s; with hard=True, SIGKILL what is still alive. Returns survivors."""
+    for pid in pids:
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+    left = [pid for pid in pids if not wait_gone(pid, 5)]
+    if hard and left:
+        for pid in left:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+        left = [pid for pid in left if not wait_gone(pid, 3)]
+    return left
+
+
+def force_quit(item):
+    """Force-quit an app that ignored Quit: its whole process tree, children first.
+    Claude Desktop's ShipIt can relaunch the app a few seconds later (anthropics/claude-code#50387),
+    so ShipIt is stopped too and the app is checked again."""
+    p = procs()
+    pids = [x for x in tree(p, item["pid"]) if x != item["pid"]] + [item["pid"]]
+    if item["bundle_id"] == "com.anthropic.claudefordesktop":
+        pids += [pid for pid, x in p.items() if "ShipIt" in x["comm"] and "claudefordesktop" in x["args"]]
+    left = term(pids, hard=True)
+    time.sleep(4)
+    again = app_pid(procs(), dict((b, path) for _, b, path in APPS).get(item["bundle_id"], ""))
+    if again:
+        left += term([again], hard=True)
+    return left
+
+
+def orphans():
+    """Only helpers of closed apps that were re-parented to launchd (PPID 1). No daemons."""
+    p = procs()
+    running = {bundle for _, _, bundle in APPS if app_pid(p, bundle)}
+    victims = [pid for pid, x in p.items() if x["ppid"] == 1 and any(
+        x["comm"].startswith(prefix) and owner is not None and owner not in running
+        for prefix, owner in LEFTOVERS)]
+    # MCP servers started by an app through a shared node/bun/python, orphaned after it quit.
+    # Only when no AI app is open, so a live app's MCP servers are never touched.
+    if not running:
+        victims += [pid for pid, x in p.items() if pid not in victims and check_ai.orphan_mcp(x)]
+    left = term(victims) if victims else []
+    return {"stopped": len(victims) - len(left), "left": left}
+
+
+def cleanup(hard=False):
+    done = []
+    code, out = sh("claude", "daemon", "status")
+    if code == 0 and "not running" not in out.lower():
+        sh("claude", "daemon", "stop", "--any")
+        done.append("Claude daemon stopped")
+    code, out = sh("codex", "app-server", "daemon", "version")
+    if '"status":"running"' in out.replace(" ", ""):
+        sh("codex", "app-server", "daemon", "stop")
+        done.append("Codex daemon stopped")
+    p = procs()
+    if any("opencode serve --service" in x["args"] for x in p.values()):
+        sh("opencode", "service", "stop")
+        done.append("OpenCode service stopped")
+    p = procs()
+    running = {bundle for _, _, bundle in APPS if app_pid(p, bundle)}
+    victims = []
+    for pid, x in p.items():
+        if x["ppid"] != 1:
+            continue
+        exe = x["comm"]
+        if CODEX_LOOP.search(x["args"]):
+            victims.append(pid)
+            continue
+        for prefix, owner in LEFTOVERS:
+            if exe.startswith(prefix) and (owner is None or owner not in running) \
+                    and not exe.startswith(tuple(f"{b}/Contents/MacOS/" for b in running)):
+                victims.append(pid)
+                break
+    if not running:  # orphaned MCP servers on shared node/bun/python, only with every AI app closed
+        victims += [pid for pid, x in p.items() if pid not in victims and check_ai.orphan_mcp(x)]
+    if victims:
+        left = term(victims, hard=hard)
+        done.append(f"orphaned helpers stopped: {len(victims) - len(left)}")
+        if left:
+            done.append(f"did not exit: {left}")
+    return done
+
+
+def summary():
+    p = check_ai.load_processes()
+    n = sum(1 for x in p.values() if check_ai.classify(x))
+    return n
+
+
+def main():
+    args = sys.argv[1:]
+    if "--plan" in args:
+        print(json.dumps(plan(), ensure_ascii=False, indent=2))
+        return 0
+    if "--kill-left" in args:
+        actions, problems = [], []
+        for a in plan()["apps"]:
+            if a["bundle_id"] == "com.stablyai.orca" and a.get("workspaces"):
+                problems.append("Orca: agents are not asleep, not force-quit (put them to sleep first)")
+                continue
+            left = force_quit(a)
+            (problems if left else actions).append(
+                f"{a['name']}: " + (f"still running {left}" if left else "force-quit"))
+        actions += cleanup(hard=True)
+        print(json.dumps({"ok": not problems, "actions": actions, "problems": problems,
+                          "ai_processes_left": summary()}, ensure_ascii=False))
+        return 0 if not problems else 1
+    if "--orphans" in args:
+        print(json.dumps(orphans(), ensure_ascii=False))
+        return 0
+    if "--cleanup" in args:
+        print(json.dumps({"ok": True, "actions": cleanup(), "ai_processes_left": summary()},
+                         ensure_ascii=False))
+        return 0
+    kill = "--kill" in args
+    force = "--force" in args or kill
+    only = args[args.index("--only") + 1] if "--only" in args else None
+    pl = plan()
+    targets = [a for a in pl["apps"] if only is None or a["name"].lower().startswith(only)]
+    busy = [a for a in targets if a["busy"]]
+    if busy and not force:
+        print(json.dumps({"ok": False, "reason": "busy", "busy": busy}, ensure_ascii=False))
+        return 2
+    actions, problems, stuck = [], [], []
+    for a in targets:
+        if a["bundle_id"] == "com.stablyai.orca" and a.get("workspaces"):
+            code, out = sh(os.path.join(HERE, "orca-sleep-all"), *(["--force"] if force else []),
+                           timeout=180)
+            if code != 0:
+                problems.append(f"Orca could not put workspaces to sleep: {out[:300]}")
+                continue  # don't quit Orca, or agents keep running in the background
+            actions.append("Orca: all workspaces asleep")
+        if quit_app(a):
+            actions.append(f"{a['name']}: quit")
+        elif kill and not (a["bundle_id"] == "com.stablyai.orca" and orca_status().get("live")):
+            left = force_quit(a)
+            if left:
+                problems.append(f"{a['name']}: still running after SIGKILL: {left}")
+            else:
+                actions.append(f"{a['name']}: force-quit")
+        else:
+            stuck.append({"name": a["name"], "pid": a["pid"]})
+            problems.append(f"{a['name']}: did not quit within 20 s")
+    actions += cleanup(hard=kill)
+    res = {"ok": not problems, "actions": actions, "problems": problems, "stuck": stuck,
+           "terminal_agents": pl["terminal_agents"], "ai_processes_left": summary()}
+    print(json.dumps(res, ensure_ascii=False))
+    return 0 if not problems else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

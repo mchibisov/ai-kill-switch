@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""orca-sleep-all: put every Orca workspace with live terminals to sleep (like Sleep in the sidebar).
+
+Agents exit and their sessions are recorded for resume: when the workspace is opened
+again, Orca relaunches `claude --resume <id>`, `codex resume <id>` and so on.
+
+  orca-sleep-all            sleep everything except workspaces with busy agents
+  orca-sleep-all --force    sleep everything, even if an agent is working or waiting
+  orca-sleep-all --status   only show what is live (JSON)
+Exit: 0 all asleep (or nothing to do), 2 busy agents (without --force),
+3 Orca not running, 1 error.
+
+Uses the internal RPC `worktree.sleep` (not exposed by the Orca CLI). An Orca update
+may break it: it then exits 1 with a clear error.
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import uuid
+
+META = os.path.expanduser("~/Library/Application Support/orca/orca-runtime.json")
+BUSY = {"working", "permission"}
+
+
+def rpc(method, params=None, timeout=60):
+    with open(META) as f:
+        meta = json.load(f)
+    endpoint = next(t["endpoint"] for t in meta["transports"] if t["kind"] == "unix")
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(timeout)
+    s.connect(endpoint)
+    req_id = str(uuid.uuid4())
+    s.sendall((json.dumps({"id": req_id, "authToken": meta["authToken"],
+                           "method": method, "params": params}) + "\n").encode())
+    buf = b""
+    try:
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                raise RuntimeError("Orca closed the connection without replying")
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                if not line.strip():
+                    continue
+                msg = json.loads(line)
+                if msg.get("id") != req_id:
+                    continue  # keepalive and unrelated frames
+                if not msg.get("ok"):
+                    err = msg.get("error") or {}
+                    raise RuntimeError(f"{method}: {err.get('code', '')} {err.get('message', msg)}")
+                return msg.get("result")
+    finally:
+        s.close()
+
+
+def orca_running():
+    try:
+        with open(META) as f:
+            pid = json.load(f).get("pid")
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return False
+
+
+def cli_json(*args):
+    out = subprocess.run(["orca", *args, "--json"], capture_output=True, text=True, timeout=60)
+    data = json.loads(out.stdout)
+    if not data.get("ok"):
+        raise RuntimeError(f"orca {' '.join(args)}: {data.get('error')}")
+    return data["result"]
+
+
+def live_worktrees():
+    """Workspaces with live terminals: id, name, agent states."""
+    res = cli_json("worktree", "ps")
+    items = []
+    for w in res.get("worktrees", []):
+        if not (w.get("liveTerminalCount") or w.get("hasAttachedPty")):
+            continue
+        agents = [a.get("status") or a.get("state") for a in w.get("agents", [])]
+        items.append({"id": w["worktreeId"], "name": w.get("displayName") or w.get("path"),
+                      "kind": w.get("workspaceKind"), "terminals": w.get("liveTerminalCount", 0),
+                      "status": w.get("status"), "agents": agents,
+                      "busy": w.get("status") in BUSY or any(a in BUSY for a in agents)})
+    return items
+
+
+def selector(item):
+    if item["kind"] == "folder":
+        return f"folder:{item['id']}"
+    return f"id:{item['id']}"
+
+
+def main():
+    force = "--force" in sys.argv
+    if not orca_running():
+        print(json.dumps({"ok": True, "orca": "not_running", "slept": []}, ensure_ascii=False))
+        return 3
+    items = live_worktrees()
+    if "--status" in sys.argv:
+        print(json.dumps({"ok": True, "live": items}, ensure_ascii=False, indent=2))
+        return 0
+    busy = [i for i in items if i["busy"]]
+    if busy and not force:
+        print(json.dumps({"ok": False, "reason": "busy", "busy": busy}, ensure_ascii=False))
+        return 2
+    slept, failed = [], []
+    for item in items:
+        try:
+            rpc("worktree.sleep", {"worktree": selector(item)}, timeout=120)
+            slept.append(item["name"])
+        except Exception as e:  # noqa: BLE001 - report each one
+            failed.append({"name": item["name"], "error": str(e)})
+    # Sleep is async: wait until terminals are really gone.
+    deadline = time.time() + 30
+    left = live_worktrees()
+    while left and time.time() < deadline:
+        time.sleep(1)
+        left = live_worktrees()
+    ok = not failed and not left
+    print(json.dumps({"ok": ok, "slept": slept, "failed": failed,
+                      "still_live": left}, ensure_ascii=False))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:  # noqa: BLE001
+        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        sys.exit(1)

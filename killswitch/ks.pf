@@ -1,0 +1,47 @@
+# ks: kill switch для VPN-клиентов на Xray: Happ, OneXray, OneXraySE (якорь pf "ks").
+# Идея: программы пользователя выходят наружу только через туннель VPN (utun),
+# в локальную сеть, к адресам из direct.conf и, в обычном режиме, к RU-сетям.
+# При наличии /etc/ks/strict скрипт ks убирает проход к <ks_ru> и <ks_servers>.
+# root (расширение OneXraySE, службы Apple) выходит напрямую куда угодно,
+# поэтому любой новый сервер VPN подключается без правки правил.
+# Входящий трафик не фильтруется, поэтому все разрешения без отслеживания
+# состояния (no state): при включении не рвутся уже открытые соединения.
+
+table <ks_ru>     persist file "/etc/ks/ru.txt"
+table <ks_direct> persist file "/etc/ks/direct.ips"
+table <ks_servers> persist file "/etc/ks/servers.ips"
+table <ks_lan4>   const { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 }
+table <ks_lan6>   const { fe80::/10, ff00::/8 }
+
+# loopback, AirDrop и Continuity
+pass quick on lo0 all no state
+pass quick on { awdl0 llw0 } all no state
+
+# туннель OneXraySE: пакеты с адресов TUN (198.18.0.1, fc00::1).
+# Правило "on utun" не работает: в pf на macOS нет групп интерфейсов,
+# а номер utunN меняется при каждом подключении.
+pass out quick from { 198.18.0.0/15, fc00::/64 } no state
+
+# DNS_GUARD_RULE
+
+# получение адреса в сети: DHCP, DHCPv6, ICMPv6 (обнаружение соседей и роутера)
+pass out quick inet proto udp from any port 68 to any port 67 no state
+pass out quick inet6 proto udp from any port 546 to any port 547 no state
+pass out quick inet6 proto icmp6 all icmp6-type { routersol, neighbrsol, neighbradv } no state
+
+# root: расширение OneXraySE и системные службы ходят напрямую
+pass out quick proto { tcp, udp } all user root no state
+# страховка: серверы из конфига OneXraySE (если фильтр по user не сработает)
+pass out quick to <ks_servers> no state
+
+# системный DNS-резолвер (без него при выключенном VPN не откроются RU-сайты и подписка)
+pass out quick proto { tcp, udp } to any port 53 user _mdnsresponder no state
+
+# локальная сеть, российские адреса, ручные исключения (подписка и т. п.)
+pass out quick to <ks_lan4> no state
+pass out quick to <ks_lan6> no state
+pass out quick to <ks_ru> no state
+pass out quick to <ks_direct> no state
+
+# всё остальное наружу запрещено (return: программа сразу получает ошибку, а не висит)
+block return out log quick all

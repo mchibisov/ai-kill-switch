@@ -1,0 +1,9 @@
+backups/
+CONTEXT.md
+*.pyc
+__pycache__/
+.DS_Store
+build/
+app/assets/variants/0[2345789]-*.png
+app/assets/variants/gen.log
+app/assets/variants/sheet.png

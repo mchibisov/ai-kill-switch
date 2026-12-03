@@ -1,0 +1,704 @@
+#!/usr/bin/env python3
+"""vpn-audit: checks the running OneXray / OneXraySE config for things that leak the real IP.
+
+Reads the active tunnel config without root (`scutil --nc show`), then reports:
+  - profile name and type, Capture all traffic (includeAllNetworks), tunnel address;
+  - where Xray can send representative AI DNS names and IP targets;
+  - whether the server address is in the Russian network list (/etc/ks/ru.txt);
+  - direct rules in plain words.
+Other clients (Happ, incy) keep their Xray config private: for them only the exit check works.
+Exit code: 0 ok, 1 warnings, 2 no readable active OneXray config.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from functools import lru_cache
+import ipaddress
+import json
+from pathlib import Path
+import re
+import socket
+import subprocess
+
+AI_DOMAINS = (
+    "anthropic.com", "api.anthropic.com", "console.anthropic.com", "statsig.anthropic.com",
+    "claude.ai", "www.claude.ai", "claude.com", "api.claude.com",
+    "claudeusercontent.com", "a.claudeusercontent.com",
+    "openai.com", "api.openai.com", "auth.openai.com", "platform.openai.com",
+    "chatgpt.com", "ab.chatgpt.com", "ws.chatgpt.com", "cdn.oaistatic.com",
+    "oaistatic.com", "files.oaiusercontent.com", "oaiusercontent.com", "oai.com",
+    "gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com",
+    "aiplatform.googleapis.com", "ai.google.dev", "www.gstatic.com",
+    "statsig.com", "statsigapi.net", "api.statsig.com", "events.statsigapi.net",
+    "featuregates.org", "sentry.io", "ingest.sentry.io", "ingest.us.sentry.io",
+)
+PROXY_PROTOCOLS = {
+    "vless", "vmess", "shadowsocks", "socks", "http", "trojan", "wireguard",
+    "hysteria", "hysteria2", "tuic",
+}
+# GeoData shipped inside OneXraySE or OneXray (App Store). The running core may use a newer
+# downloaded copy, so results based on it are a close approximation, not proof.
+_GEO_SUBPATH = "Contents/Frameworks/App.framework/Versions/A/Resources/flutter_assets/assets/dat"
+GEODATA_BY_BUNDLE = {
+    "net.yuandev.onexray.se": Path("/Applications/OneXraySE.app") / _GEO_SUBPATH,
+    "net.yuandev.onexray": Path("/Applications/OneXray.app") / _GEO_SUBPATH,
+}
+BUNDLED_GEODATA = GEODATA_BY_BUNDLE["net.yuandev.onexray.se"]
+# OneXraySE (system extension) and OneXray from the App Store share the config format.
+ONEXRAY_PROFILE = re.compile(r"\[VPN:net\.yuandev\.onexray(?:\.se)?\]")
+TUN_NET = ipaddress.ip_network("198.18.0.0/15")
+RU_LIST = "/etc/ks/ru.txt"
+
+
+def sh(*cmd):
+    return subprocess.run(cmd, capture_output=True, text=True).stdout
+
+
+def connected_client():
+    """(name, bundle id) of the connected VPN profile, or (None, None).
+    A connected OneXray profile wins: its config can be audited."""
+    found = []
+    for line in sh("scutil", "--nc", "list").splitlines():
+        if "(Connected)" in line:
+            name = re.search(r'"([^"]*)"', line)
+            bundle = re.search(r"\[VPN:([^\]]+)\]", line)
+            found.append((name.group(1) if name else "VPN", bundle.group(1) if bundle else ""))
+    onexray = [f for f in found if f[1] in GEODATA_BY_BUNDLE]
+    return (onexray or found or [(None, None)])[0]
+
+
+def tunnel_request():
+    """The JSON OneXray or OneXraySE handed to its tunnel, or (None, reason)."""
+    lst = sh("scutil", "--nc", "list")
+    profiles = [line for line in lst.splitlines() if ONEXRAY_PROFILE.search(line)]
+    if not profiles:
+        return None, "OneXray VPN profile not found"
+    line = next((line for line in profiles if "(Connected)" in line), None)
+    if not line:
+        return None, "OneXray is not connected"
+    identifier = re.search(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", line)
+    if not identifier:
+        return None, "could not identify the OneXray VPN profile"
+    uid = identifier.group()
+    m = re.search(r"request : <data> 0x([0-9a-fA-F]+)", sh("scutil", "--nc", "show", uid))
+    if not m:
+        return None, "could not read the OneXray config"
+    try:
+        return json.loads(bytes.fromhex(m.group(1))), None
+    except ValueError:
+        return None, "could not parse the OneXray config"
+
+
+def all_match(values):
+    """False wins over unknown when conditions of a rule are combined."""
+    unknown = False
+    for value in values:
+        if value is False:
+            return False
+        unknown |= value is None
+    return None if unknown else True
+
+
+def any_match(values):
+    result = all_match(None if value is None else not value for value in values)
+    return None if result is None else not result
+
+
+def domain_matches(kind, pattern, host):
+    if kind == "regexp":
+        try:
+            return re.search(pattern, host, re.ASCII) is not None
+        except re.error:
+            return None
+    pattern = pattern.lower()
+    if kind == "domain":
+        return host == pattern or host.endswith("." + pattern)
+    if kind == "full":
+        return host == pattern
+    if kind == "keyword":
+        return pattern in host
+    return None
+
+
+def geo_reference(entry, default_file, prefix):
+    if entry.startswith(prefix + ":"):
+        return default_file, entry.split(":", 1)[1]
+    aliases = ("ext:", "ext-ip:") if prefix == "geoip" else ("ext:", "ext-domain:", "ext-site:")
+    if entry.startswith(aliases):
+        parts = entry.split(":", 2)
+        if len(parts) == 3:
+            return parts[1], parts[2]
+    return None, None
+
+
+def split_ip_negation(entry):
+    stripped = entry.lstrip("!")
+    return stripped, (len(entry) - len(stripped)) % 2 == 1
+
+
+def varint(data, offset):
+    value = 0
+    for shift in range(0, 70, 7):
+        byte = data[offset]
+        offset += 1
+        value |= (byte & 127) << shift
+        if byte < 128:
+            return value, offset
+    raise ValueError("invalid GeoData varint")
+
+
+def fields(data):
+    """Read the protobuf fields used by Xray's GeoSiteList and GeoIPList."""
+    offset = 0
+    while offset < len(data):
+        tag, offset = varint(data, offset)
+        number, wire = tag >> 3, tag & 7
+        if wire == 0:
+            value, offset = varint(data, offset)
+        elif wire == 2:
+            size, offset = varint(data, offset)
+            end = offset + size
+            if end > len(data):
+                raise ValueError("truncated GeoData field")
+            value, offset = data[offset:end], end
+        elif wire in (1, 5):
+            offset += 8 if wire == 1 else 4
+            if offset > len(data):
+                raise ValueError("truncated GeoData field")
+            continue
+        else:
+            raise ValueError("unsupported GeoData wire type")
+        yield number, value
+
+
+def geo_text(value):
+    return bytes(value).decode("utf-8")
+
+
+class GeoData:
+    """A caller-supplied snapshot of the files loaded by the running core."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.files = {}
+        self.categories = {}
+
+    def entries(self, filename, code, is_ip=False):
+        if not self.directory or not filename or Path(filename).name != filename:
+            return None
+        key = (filename, code.upper(), is_ip)
+        if key not in self.categories:
+            try:
+                if filename not in self.files:
+                    self.files[filename] = {
+                        geo_text(next(value for field, value in fields(item) if field == 1)).upper(): item
+                        for number, item in fields(memoryview((self.directory / filename).read_bytes()))
+                        if number == 1
+                    }
+                category = list(fields(self.files[filename][key[1]]))
+                if is_ip:
+                    nets = []
+                    for number, value in category:
+                        if number == 2:
+                            cidr = dict(fields(value))
+                            nets.append(ipaddress.ip_network(
+                                (ipaddress.ip_address(bytes(cidr[1])), cidr.get(2, 0)), strict=False,
+                            ))
+                    result = nets
+                else:
+                    result = []
+                    for number, value in category:
+                        if number == 2:
+                            parts = list(fields(value))
+                            domain = dict(parts)
+                            attributes = {
+                                geo_text(dict(fields(attribute))[1])
+                                for field, attribute in parts if field == 3
+                            }
+                            kind = ("keyword", "regexp", "domain", "full")[domain.get(1, 0)]
+                            result.append((kind, geo_text(domain[2]), attributes))
+                self.categories[key] = result
+            except (OSError, ValueError, IndexError, KeyError, TypeError, StopIteration):
+                self.categories[key] = None
+        return self.categories[key]
+
+    @lru_cache(maxsize=4096)
+    def domain(self, entry, host, default="keyword"):
+        filename, category = geo_reference(entry, "geosite.dat", "geosite")
+        if not category:
+            kind, separator, pattern = entry.partition(":")
+            if separator and kind in ("domain", "full", "keyword", "regexp"):
+                return domain_matches(kind, pattern, host)
+            if kind == "dotless" and separator:
+                return domain_matches("regexp", "^[^.]*" + pattern + "[^.]*$", host)
+            return domain_matches(default, entry, host)
+        code, *attributes = category.lower().split("@")
+        if any(not attribute for attribute in attributes):
+            return None
+        domains = self.entries(filename, code)
+        if domains is None:
+            return None
+        return any_match(
+            domain_matches(kind, pattern, host)
+            for kind, pattern, available in domains
+            if all(attribute in available for attribute in attributes)
+        )
+
+    def ip(self, entries, addresses):
+        if not addresses:
+            return None if addresses is None else False
+        groups = {}
+        # Xray unions the CIDRs in each positive/negative custom/GeoIP set
+        # before inverting a negative set. Families absent from a set do not match.
+        for entry in entries:
+            entry, reverse = split_ip_negation(entry)
+            filename, code = geo_reference(entry, "geoip.dat", "geoip")
+            if code is not None:
+                code, code_reverse = split_ip_negation(code)
+                reverse ^= code_reverse
+                nets = self.entries(filename, code, is_ip=True)
+            else:
+                try:
+                    nets = [ipaddress.ip_network(entry, strict=False)]
+                except ValueError:
+                    nets = None
+            groups.setdefault((filename is not None, reverse), []).append(nets)
+
+        results = []
+        for (_, reverse), categories in groups.items():
+            unknown = any(nets is None for nets in categories)
+            for address in addresses:
+                if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+                    address = address.ipv4_mapped
+                family = False
+                member = False
+                for nets in categories:
+                    for network in nets or ():
+                        if address.version == network.version:
+                            family = True
+                            member |= address in network
+                if member:
+                    results.append(not reverse)
+                elif unknown:
+                    results.append(None)
+                else:
+                    results.append(reverse and family)
+        return any_match(results)
+
+
+def load_ru():
+    nets = []
+    try:
+        for line in open(RU_LIST):
+            line = line.strip()
+            if line:
+                try:
+                    nets.append(ipaddress.ip_network(line, strict=False))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return nets
+
+
+def in_ru(ip, nets):
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(a in n for n in nets if n.version == a.version)
+
+
+def resolve(host):
+    try:
+        return sorted({i[4][0] for i in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)})
+    except OSError:
+        return []
+
+
+@dataclass(frozen=True)
+class Target:
+    host: str
+    addresses: tuple | None
+    network: str
+    port: int
+    protocol: str | None
+    inbound: str | None
+
+
+def matches_port(spec, port):
+    if isinstance(spec, bool):
+        return None
+    for part in str(spec).split(","):
+        start, sep, end = part.strip().partition("-")
+        try:
+            if int(start) <= port <= int(end if sep else start):
+                return True
+        except ValueError:
+            return None
+    return False
+
+
+def string_list(value):
+    return value.split(",") if isinstance(value, str) else value or ()
+
+
+def rule_matches(rule, target, addresses, geodata):
+    checks = []
+    domains = rule.get("domains", rule.get("domain"))
+    if domains:
+        checks.append(bool(target.host) and any_match(geodata.domain(d, target.host) for d in string_list(domains)))
+    if rule.get("ip"):
+        checks.append(geodata.ip(string_list(rule["ip"]), addresses))
+    if rule.get("inboundTag"):
+        checks.append(None if target.inbound is None else target.inbound in string_list(rule["inboundTag"]))
+    if rule.get("port"):
+        checks.append(matches_port(rule["port"], target.port))
+    if rule.get("protocol"):
+        checks.append(None if target.protocol is None else any(
+            p != "" and target.protocol.startswith(p) for p in string_list(rule["protocol"])
+        ))
+    if rule.get("network"):
+        checks.append(any(target.network == network.lower() for network in string_list(rule["network"])))
+    if any(value and key not in {
+        "type", "ruleTag", "outboundTag", "balancerTag", "domain", "domains", "ip",
+        "inboundTag", "port", "protocol", "network", "webhook",
+    } for key, value in rule.items()):
+        checks.append(None)
+    return all_match(checks) if checks else None
+
+
+def outbound_status(outbound):
+    protocol = outbound.get("protocol")
+    if protocol == "blackhole":
+        return "blocked"
+    if protocol in PROXY_PROTOCOLS:
+        return "proxy"
+    stream = outbound.get("streamSettings") or {}
+    settings = outbound.get("settings") or {}
+    if protocol == "freedom" and not (
+        outbound.get("proxySettings") or (stream.get("sockopt") or {}).get("dialerProxy")
+        or settings.get("redirect") or settings.get("finalRules")
+    ):
+        return "direct"
+    return "unknown"
+
+
+def route(target, routing, outbounds, geodata, dns_addresses):
+    """Evaluate possible first matches with the destination information available."""
+    if routing.get("script"):
+        return "unknown", "", "routing script is not evaluated"
+    strategy = str(routing.get("domainStrategy", "")).lower()
+    tagged = {outbound.get("tag"): outbound for outbound in outbounds if outbound.get("tag")}
+    candidates = []
+
+    def pass_rules(addresses, resolve_on_demand=False):
+        for index, rule in enumerate(routing.get("rules") or [], 1):
+            ips = addresses
+            if resolve_on_demand and not addresses and rule.get("ip"):
+                ips = dns_addresses
+            match = rule_matches(rule, target, ips, geodata)
+            if match is False:
+                continue
+            tag = rule.get("outboundTag") or rule.get("balancerTag") or ""
+            outbound = tagged.get(tag, {}) if rule.get("outboundTag") else {}
+            candidates.append((outbound_status(outbound), tag, f"routing rule {index}"))
+            if match is True:
+                return True
+        return False
+
+    # With sniffing in routeOnly mode the original IP can already be present
+    # during the first pass. A plain domain starts with an empty IP list.
+    addresses = target.addresses
+    if strategy == "ipondemand" and target.host:
+        matched = pass_rules(addresses, resolve_on_demand=addresses == ())
+    else:
+        matched = pass_rules(addresses)
+        if not matched and strategy == "ipifnonmatch" and target.host:
+            if addresses == ():
+                matched = pass_rules(dns_addresses)
+    if not matched:
+        outbound = outbounds[0] if outbounds else {}
+        candidates.append((outbound_status(outbound), outbound.get("tag", ""), "default outbound"))
+
+    statuses = {status for status, _, _ in candidates}
+    if len(statuses) != 1:
+        return "unknown", "", "route depends on unavailable DNS, GeoData or rule conditions"
+    status = statuses.pop()
+    if len(candidates) == 1:
+        return candidates[0]
+    tags = {tag for _, tag, _ in candidates}
+    return status, next(iter(tags)) if len(tags) == 1 else "", "possible routes share this outcome"
+
+
+def known_addresses(host, dns, geodata):
+    # System DNS is not necessarily Xray's DNS. Only use literal answers saved
+    # in this config and avoid queries for AI names from this process.
+    if str(dns.get("queryStrategy", "useip")).lower() != "useip":
+        return None
+    addresses = {}
+    for pattern, value in (dns.get("hosts") or {}).items():
+        matches = geodata.domain(pattern, host, default="full")
+        if matches is None:
+            return None
+        if matches:
+            try:
+                for item in value if isinstance(value, list) else [value]:
+                    addresses[ipaddress.ip_address(item)] = None
+            except (TypeError, ValueError):
+                # A configured alias or response code is not a literal address.
+                return None
+    return tuple(addresses) or None
+
+
+def system_addresses(host):
+    """Fallback when the config has no literal answer: the system resolver. With the VPN up
+    it asks the tunnel DNS, so the answer is close to what apps connect to (not proof)."""
+    found = []
+    for item in resolve(host):
+        try:
+            found.append(ipaddress.ip_address(item.split("%")[0]))
+        except ValueError:
+            pass
+    return tuple(found) or None
+
+
+def audit_host(host, xray, geodata, system_dns=False):
+    routing = xray.get("routing") or {}
+    outbounds = xray.get("outbounds") or []
+    addresses = known_addresses(host, xray.get("dns") or {}, geodata)
+    no_answer = False
+    if addresses is None and system_dns:
+        addresses = system_addresses(host)
+        # No DNS answer means no IP to connect to: only the domain route matters.
+        no_answer = addresses is None
+        if no_answer:
+            addresses = ()  # Xray's lookup fails too, so its IP rules cannot match
+    inbounds = [
+        inbound for inbound in (xray.get("inbounds") or [])
+        if inbound.get("protocol") in ("tun", "socks", "http", "mixed", "dokodemo-door", "tunnel")
+        and not (inbound.get("tag") and inbound.get("tag") == (xray.get("api") or {}).get("tag"))
+    ] or [{}]
+    results = []
+    for inbound in inbounds:
+        tag = inbound.get("tag") if inbound else None
+        sniff = inbound.get("sniffing") or {}
+        for network, sniffed in (("tcp", "tls"), ("udp", "quic")):
+            if network == "udp" and (inbound.get("protocol") == "http" or (
+                inbound.get("protocol") == "socks" and not (inbound.get("settings") or {}).get("udp")
+            )):
+                continue
+            overrides = sniff.get("destOverride") or []
+            protocol = sniffed if sniff.get("enabled") and (
+                sniffed in overrides or "fakedns+others" in overrides
+            ) else None
+            targets = [("domain", Target(host, (), network, 443, protocol, tag))]
+            for ip in () if no_answer else ((address,) for address in addresses) if addresses else (None,):
+                targets.append(("IP", Target("", ip, network, 443, "", tag)))
+                if sniff.get("enabled") and sniff.get("routeOnly") and protocol:
+                    targets.append(("sniffed domain + IP", Target(host, ip, network, 443, protocol, tag)))
+            for label, target in targets:
+                status, outbound, why = route(target, routing, outbounds, geodata, addresses)
+                results.append((status, outbound, f"{label}, {network}/443: {why}"))
+    for status in ("direct", "unknown", "proxy", "blocked"):
+        result = next((result for result in results if result[0] == status), None)
+        if result:
+            return result
+
+
+def describe_direct(rules, direct_tags):
+    out = []
+    for r in rules:
+        if (r.get("outboundTag") or "") not in direct_tags:
+            continue
+        what = [*string_list(r.get("domains", r.get("domain"))), *string_list(r.get("ip")),
+                *(f"protocol:{p}" for p in string_list(r.get("protocol")))]
+        if what:
+            out.append(", ".join(what))
+    return out
+
+
+def audit(geodata=None, system_dns=False):
+    req, err = tunnel_request()
+    if not req:
+        return {"ok": False, "error": err, "warnings": [err]}
+    geodata = geodata or GeoData(None)
+    try:
+        tun = req.get("tun", {})
+        meta = json.loads(req.get("metadataJson", "{}"))
+        prof = meta.get("profile") or {}
+        if not prof:  # app-managed servers (OneXraySE 26.11+): name in entries
+            entry = next(iter(meta.get("entries") or []), {})
+            prof = {"name": entry.get("name", ""), "type": entry.get("type", "server")}
+        conn = meta.get("configuration", {}).get("connection", {})
+        core = json.loads(req.get("coreInvokeText", "{}"))
+        xray = json.loads(core["payload"]["xrayJson"])
+        if not isinstance(xray, dict):
+            raise ValueError("invalid configuration")
+    except (AttributeError, KeyError, TypeError, ValueError):
+        err = "could not parse the active Xray config"
+        return {"ok": False, "error": err, "warnings": [err]}
+    outbounds = xray.get("outbounds", [])
+    proto = {o.get("tag"): o.get("protocol") for o in outbounds}
+    direct_tags = {t for t, p in proto.items() if p == "freedom"}
+    rules = xray.get("routing", {}).get("rules", [])
+
+    servers = []
+    for o in outbounds:
+        st = o.get("settings", {}) or {}
+        if o.get("protocol") in ("freedom", "blackhole", "dns"):
+            continue
+        for v in st.get("vnext", []) + st.get("servers", []) + [st]:  # new Xray format: flat address
+            if isinstance(v, dict) and v.get("address") and v["address"] not in servers:
+                servers.append(v["address"])
+    ru_nets = load_ru()
+    warnings = []
+
+    if not tun.get("includeAllNetworks"):
+        warnings.append("Capture all traffic is OFF in OneXray")
+    tun_ip = tun.get("tunIPv4", "")
+    try:
+        if ipaddress.ip_address(tun_ip) not in TUN_NET:
+            warnings.append(f"Tunnel address {tun_ip} is outside 198.18.0.0/15: the kill switch blocks all traffic")
+    except ValueError:
+        warnings.append("Tunnel address unknown")
+
+    for s in servers:
+        ips = [s] if re.match(r"^[0-9.:a-fA-F]+$", s) else resolve(s)
+        if any(in_ru(i, ru_nets) for i in ips):
+            warnings.append(f"VPN server {s} has an entry address in a Russian network")
+
+    ai = []
+    unknown = []
+    for host in AI_DOMAINS:
+        status, tag, why = audit_host(host, xray, geodata, system_dns)
+        ai.append({"host": host, "outbound": tag, "direct": status == "direct", "status": status, "why": why})
+        if status == "direct":
+            warnings.append(f"{host} has a DIRECT route via {why}")
+        elif status == "unknown":
+            unknown.append(host)
+    if unknown:
+        examples = ", ".join(unknown[:3])
+        count = len(unknown)
+        noun = "host" if count == 1 else "hosts"
+        warnings.append(f"AI routing unverified for {count} {noun}, including {examples}. See vpn-audit for details.")
+
+    provider_routing = str(prof.get("type", "")).lower() == "remnawave"
+    return {
+        "ok": not warnings,
+        "profile": prof.get("name", ""),
+        "profile_type": prof.get("type", ""),
+        "traffic_mode": conn.get("trafficMode", ""),
+        "provider_routing": provider_routing,
+        "capture_all": bool(tun.get("includeAllNetworks")),
+        "always_on": bool(tun.get("onDemandEnabled")),
+        "tun_ip": tun_ip,
+        "dns": [x for x in (tun.get("tunDnsIPv4"), tun.get("tunDnsIPv6")) if x],
+        "servers": servers,
+        "direct_rules": describe_direct(rules, direct_tags),
+        "ai_routes": ai,
+        "warnings": warnings,
+    }
+
+
+def exit_check():
+    """How services see the VPN exit. Neutral endpoints only (not Anthropic/OpenAI/Google APIs):
+    Cloudflare trace (what claude.ai and chatgpt.com get), ipinfo (generic sites) and YouTube's
+    country (Google's own geolocation, used by Google search and Gemini)."""
+    def get(url, ua="curl/8"):
+        try:
+            return subprocess.run(["curl", "-s", "-m", "12", "-A", ua, "-H", "Accept-Language: en", url],
+                                  capture_output=True, text=True, timeout=15).stdout
+        except subprocess.TimeoutExpired:
+            return ""
+    out = {}
+    trace = dict(l.split("=", 1) for l in get("https://www.cloudflare.com/cdn-cgi/trace").splitlines() if "=" in l)
+    out["cloudflare"] = {"ip": trace.get("ip", ""), "country": trace.get("loc", "")}
+    try:
+        j = json.loads(get("https://ipinfo.io/json"))
+        out["generic"] = {"ip": j.get("ip", ""), "country": j.get("country", ""), "org": j.get("org", "")}
+    except ValueError:
+        out["generic"] = {}
+    m = re.search(r'"GL":"([A-Z]{2})"', get("https://www.youtube.com/", "Mozilla/5.0 (Macintosh) Safari/605.1.15"))
+    out["google"] = {"country": m.group(1) if m else ""}
+    countries = {v.get("country") for v in out.values() if v.get("country")}
+    out["warnings"] = []
+    if "RU" in countries:
+        who = [k for k, v in out.items() if isinstance(v, dict) and v.get("country") == "RU"]
+        out["warnings"].append("Exit is seen as Russia by: " + ", ".join(who)
+                               + ". Compare the observed exit with your expected VPN address.")
+    return out
+
+
+def print_exit(e):
+    print("\nExit as seen by services:")
+    print(f"  Cloudflare: {e['cloudflare'].get('ip')}  {e['cloudflare'].get('country')}")
+    print(f"  Other sites (ipinfo): {e['generic'].get('ip')}  {e['generic'].get('country')}  {e['generic'].get('org', '')}")
+    print(f"  Google (YouTube): {e['google'].get('country') or '?'}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true", help="emit structured audit results")
+    parser.add_argument("--exit", action="store_true",
+                        help="also ask neutral services which country they see for the VPN exit (3 web requests)")
+    parser.add_argument("--exact", action="store_true",
+                        help="no fallbacks: ignore OneXraySE bundled GeoData and the system resolver")
+    parser.add_argument("--geodata-dir", type=Path, help="verified snapshot of the GeoData loaded by the running tunnel")
+    args = parser.parse_args()
+    client, bundle = connected_client()
+    if client and bundle not in GEODATA_BY_BUNDLE:
+        # Happ, incy and others do not expose their Xray config: only the exit can be checked.
+        result = {"warnings": []}
+        if args.exit:
+            result = exit_check()
+            if not any(result[key].get("country") for key in ("cloudflare", "generic", "google")):
+                result["warnings"].append("No service reported an exit country.")
+        if args.json:
+            out = {"ok": bool(args.exit) and not result["warnings"], "client": client,
+                   "routing_available": False, "warnings": result["warnings"]}
+            if args.exit:
+                out["exit"] = result
+            print(json.dumps(out, ensure_ascii=False))
+        else:
+            print(f"{client} tunnel: exit check only. Its Xray routing configuration is not readable.")
+            if args.exit:
+                print_exit(result)
+            for warning in result["warnings"]:
+                print(f"  ! {warning}")
+        # Without --exit nothing was checked: exit 2 like any unreadable config.
+        raise SystemExit(2 if not args.exit else (1 if result["warnings"] else 0))
+    bundled = GEODATA_BY_BUNDLE.get(bundle or "", BUNDLED_GEODATA)
+    geodir = args.geodata_dir or (bundled if bundled.is_dir() and not args.exact else None)
+    r = audit(GeoData(geodir), system_dns=not args.exact)
+    r["client"] = client or ""
+    r["routing_available"] = not r.get("error")
+    if args.exit and not r.get("error"):
+        r["exit"] = exit_check()
+        r["warnings"] += r["exit"]["warnings"]
+        r["ok"] = not r["warnings"]
+    if args.json:
+        print(json.dumps(r, ensure_ascii=False))
+    else:
+        if r.get("error"):
+            print(r["error"])
+        else:
+            print(f"Profile: {r['profile']} ({r['profile_type']})  mode: {r['traffic_mode']}")
+            print(f"Capture all traffic: {'on' if r['capture_all'] else 'OFF'}   tunnel: {r['tun_ip']}   servers: {', '.join(r['servers'])}")
+            print("\nAI domains:")
+            for a in r["ai_routes"]:
+                print(f"  {a['status'].upper():7}  {a['host']}  ({a['outbound'] or '?'}, {a['why']})")
+            if r.get("exit"):
+                print_exit(r["exit"])
+            print("\nGoes direct (real IP) by the config rules:")
+            for d in r["direct_rules"]:
+                print(f"  - {d[:160]}")
+            print("\nWarnings:" if r["warnings"] else "\nNo warnings.")
+            for w in r["warnings"]:
+                print(f"  ! {w}")
+    raise SystemExit(2 if r.get("error") else (1 if r["warnings"] else 0))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,817 @@
+#!/bin/bash
+# ks: kill switch для OneXraySE на pf.
+# Программы пользователя выходят наружу только через VPN, в LAN, к RU-адресам
+# и к адресам из /etc/ks/direct.conf. Подробности: docs/GUIDE.md, интерфейс для других программ: docs/INTEGRATION.md.
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+ANCHOR=ks
+ETC=/etc/ks
+RULES=$ETC/ks.pf
+RU=$ETC/ru.txt
+DIRECT=$ETC/direct.conf
+STRICT=$ETC/strict
+DNS_GUARD=$ETC/dns-guard
+SERVERS=$ETC/servers.txt
+RUN=/var/run
+TOKEN=$RUN/ks.token
+OFF=$RUN/ks.off
+UNTIL=$RUN/ks.until
+KEEP=$RUN/ks.keep
+TRIAL=$RUN/ks.trial   # время окончания пробного режима (для приложения)
+STATE=$RUN/ks.state
+STAMP=$RUN/ks.direct.stamp
+LOG=/var/log/ks.log
+LOCK=$RUN/ks.lock
+BIN=/usr/local/bin/ks
+LABEL=local.ks.guard
+BUNDLED_LABEL=local.ai-kill-switch.guard
+OLD_LABEL=local.ks   # до 02.12.2026; запись в «Объектах входа» могла остаться выключенной
+SUBURL=$ETC/subscription.url   # URL подписки (секрет, только root)
+SUBHOSTS=$ETC/subscription.hosts
+PLIST=/Library/LaunchDaemons/$LABEL.plist
+SUDOERS=/etc/sudoers.d/ks
+RIPE_URL=https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-latest
+TRIAL_SEC=180
+SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# ---------- общие ----------
+is_root() { [ "$(id -u)" = 0 ]; }
+need_root() { is_root || { echo "Нужны права администратора: sudo ks $*"; exit 1; }; }
+log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+tunnel_ip() {
+  ifconfig 2>/dev/null | awk '
+    /^[^[:space:]]/ { tunnel = /^utun[0-9]+:/ }
+    tunnel && $1 == "inet" && $2 ~ /^198\.(18|19)\./ { print $2; exit }
+  '
+}
+vpn_up() { [ -n "$(tunnel_ip)" ]; }
+# Имя подключённого VPN-профиля: Happ, OneXraySE, OneXray (App Store), incy и любой другой.
+vpn_client() {
+  scutil --nc list 2>/dev/null | awk -F'"' '/\(Connected\)/ { print $2; exit }' | tr -d '\\' | tr -cd '[:print:]'
+}
+pf_enabled() { pfctl -s info 2>/dev/null | grep -q '^Status: Enabled'; }
+anchor_in_main() { pfctl -sr 2>/dev/null | grep -q "anchor \"$ANCHOR\""; }
+armed() { pfctl -a "$ANCHOR" -sr 2>/dev/null | grep -q '^block return out'; }
+bundled_guard_loaded() { launchctl print "system/$BUNDLED_LABEL" >/dev/null 2>&1; }
+guard_loaded() { bundled_guard_loaded || launchctl print "system/$LABEL" >/dev/null 2>&1; }
+write_state() { echo "$*" > "$STATE"; chmod 644 "$STATE"; }
+
+ensure_files() {
+  mkdir -p "$ETC"
+  [ -f "$RU" ] || : > "$RU"
+  [ -f "$SERVERS" ] || : > "$SERVERS"
+  [ -f "$DIRECT" ] || printf '# Адреса, куда программам можно напрямую (домен или IP, по одному в строке).\n# Например, сайт обновления подписки VPN, чтобы клиент обновлял её при выключенном VPN.\n' > "$DIRECT"
+  [ -f "$ETC/direct.ips" ] && [ -f "$ETC/servers.ips" ] || resolve_lists
+}
+
+# pf сам резолвит имена в файлах таблиц и падает целиком, если имя не резолвится
+# (например, DNS временно недоступен). Поэтому в pf идут только IP: имена из
+# direct.conf и servers.txt резолвятся здесь, нерезолвящиеся пропускаются.
+# Системный резолвер (mDNSResponder). dig читает /etc/resolv.conf, а при OneXraySE он пустой:
+# каждый dig ждал таймаут, и включение занимало ~3 минуты.
+resolve_name() {
+  dscacheutil -q host -a name "$1" 2>/dev/null | awk '/^ip_address:/ {print $2} /^ipv6_address:/ {print $2}'
+}
+
+# Последние удачные адреса каждого имени: при сбое DNS (смена сети, блокировка DNS) имя
+# сохраняет прежние IP, иначе узлы подписки выпали бы из таблиц и VPN не смог бы подключиться.
+RESOLVED=$ETC/resolved.cache
+resolve_to_ips() {
+  local line ips
+  sed -e 's/#.*//' -e 's/[[:space:]]//g' "$1" 2>/dev/null | sed '/^$/d' | while read -r line; do
+    if echo "$line" | grep -qE '^[0-9.]+(/[0-9]+)?$|:'; then echo "$line"
+    else
+      ips=$(resolve_name "$line")
+      if [ -n "$ips" ]; then
+        printf '%s\n' "$ips"
+        { awk -v h="$line" '$1 != h' "$RESOLVED" 2>/dev/null
+          printf '%s\n' "$ips" | awk -v h="$line" -v t="$(date +%s)" '{print h, $1, t}'; } > "$RESOLVED.tmp" &&
+          mv "$RESOLVED.tmp" "$RESOLVED" && chmod 644 "$RESOLVED"
+      else
+        # не дольше 7 дней: адрес удалённого из DNS узла мог уйти другому сервису
+        awk -v h="$line" -v min="$(( $(date +%s) - 7 * 86400 ))" '$1 == h && $3 >= min {print $2}' "$RESOLVED" 2>/dev/null
+      fi
+    fi
+  done | sort -u
+}
+# Адреса Cloudflare в таблице серверов открыли бы напрямую и chatgpt.com, и другие сайты за
+# тем же CDN (например, адрес загрузки XHTTP за CDN). Такие адреса не пропускаем.
+CDN4="173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22"
+drop_cdn() {
+  awk -v cdn="$CDN4" -v logf="$LOG" '
+    function ip2n(s,  a) { split(s, a, "."); return ((a[1]*256 + a[2])*256 + a[3])*256 + a[4] }
+    BEGIN { n = split(cdn, c, " "); for (i = 1; i <= n; i++) { split(c[i], p, "/"); base[i] = ip2n(p[1]); size[i] = 2^(32 - p[2]) } }
+    {
+      ip = $1; sub(/\/.*/, "", ip)
+      if (tolower(ip) ~ /^(2400:cb00|2606:4700|2803:f800|2405:b500|2405:8100|2a06:98c[0-7]|2c0f:f248):/) { print "CDN-адрес исключён из серверов: " $1 >> logf; next }
+      if (ip ~ /^[0-9.]+$/) { x = ip2n(ip); for (i = 1; i <= n; i++) if (x >= base[i] && x < base[i] + size[i]) { print "CDN-адрес исключён из серверов: " $1 >> logf; next } }
+      print
+    }'
+}
+resolve_lists() {
+  local f
+  resolve_to_ips "$DIRECT" > "$DIRECT.ips.tmp" && mv "$DIRECT.ips.tmp" "$ETC/direct.ips"
+  # Серверы: найденные в OneXraySE + все узлы подписки (чтобы тест скорости работал без VPN).
+  cat "$SERVERS" "$SUBHOSTS" 2>/dev/null > "$SERVERS.all.tmp"
+  resolve_to_ips "$SERVERS.all.tmp" | drop_cdn > "$SERVERS.ips.tmp" && mv "$SERVERS.ips.tmp" "$ETC/servers.ips"
+  rm -f "$SERVERS.all.tmp"
+  chmod 644 "$ETC/direct.ips" "$ETC/servers.ips"
+}
+
+load_rules() {
+  local rules="$RULES" tmp="" result
+  if [ -f "$STRICT" ] || [ -f "$DNS_GUARD" ]; then
+    tmp=$(mktemp "$ETC/.rules.XXXXXX") || return 1
+    if ! awk -v strict="$([ -f "$STRICT" ] && echo 1 || echo 0)" \
+        -v dns="$([ -f "$DNS_GUARD" ] && echo 1 || echo 0)" '
+      strict && /^pass out quick to <ks_(ru|servers)> / { next }
+      dns && /^# DNS_GUARD_RULE$/ {
+        print "block return out log quick proto { tcp, udp } from any to any port { 53, 853 }"
+        next
+      }
+      { print }
+    ' "$RULES" > "$tmp"; then
+      rm -f "$tmp"; return 1
+    fi
+    rules=$tmp
+  fi
+  if [ "${1:-}" = --check ] || ! anchor_in_main; then
+    local flags=(-q)
+    [ "${1:-}" != --check ] || flags+=(-n)
+    { cat /etc/pf.conf
+      printf '\nanchor "%s"\nload anchor "%s" from "%s"\n' "$ANCHOR" "$ANCHOR" "$rules"
+    } | pfctl "${flags[@]}" -f - 2>>"$LOG"
+    result=$?
+  else
+    pfctl -q -a "$ANCHOR" -f "$rules" 2>>"$LOG"
+    result=$?
+  fi
+  [ -z "$tmp" ] || rm -f "$tmp"
+  return "$result"
+}
+
+hold_ref() {
+  pf_enabled && [ -s "$TOKEN" ] && return 0
+  pfctl -E 2>&1 | awk '/[Tt]oken/ {print $NF}' > "$TOKEN"
+}
+
+arm() {
+  ensure_files
+  # сохранённая таблица могла появиться до фильтра CDN
+  if [ -f "$ETC/servers.ips" ]; then drop_cdn < "$ETC/servers.ips" > "$ETC/servers.ips.tmp" && mv "$ETC/servers.ips.tmp" "$ETC/servers.ips" && chmod 644 "$ETC/servers.ips"; fi
+  load_rules || return 1
+  hold_ref
+  armed && pf_enabled
+}
+
+disarm() {
+  pfctl -q -a "$ANCHOR" -F rules 2>/dev/null
+  [ -s "$TOKEN" ] && pfctl -X "$(cat "$TOKEN")" >/dev/null 2>&1
+  rm -f "$TOKEN"
+}
+
+# адреса серверов из конфигов OneXraySE и OneXray из App Store (копятся в servers.txt).
+# Happ и incy конфиг не показывают: их узлы приходят из подписки (ks subscription).
+onexray_servers() {
+  local id
+  for id in $(scutil --nc list 2>/dev/null | awk '/\[VPN:net\.yuandev\.onexray(\.se)?\]/ {for (i = 1; i <= NF; i++) if ($i ~ /^[0-9A-F-]{36}$/) print $i}'); do
+  scutil --nc show "$id" 2>/dev/null | sed -n 's/.*request : <data> 0x//p' | xxd -r -p 2>/dev/null \
+    | grep -oE 'address[\\"]+:[\\"]+[A-Za-z0-9.:-]+' | sed -E 's/.*[\\"]//' \
+    | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$|:.*:|^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$'
+  done
+}
+
+refresh_direct() {
+  local new; new=$(onexray_servers)
+  if [ -n "$new" ]; then
+    { cat "$SERVERS"; echo "$new"; } | sed '/^$/d' | sort -u > "$SERVERS.tmp" && mv "$SERVERS.tmp" "$SERVERS"
+    chmod 644 "$SERVERS"
+  fi
+  resolve_lists
+  pfctl -q -a "$ANCHOR" -t ks_direct -T replace -f "$ETC/direct.ips" 2>>"$LOG"
+  pfctl -q -a "$ANCHOR" -t ks_servers -T replace -f "$ETC/servers.ips" 2>>"$LOG"
+  touch "$STAMP"
+}
+
+# RIPE: ripencc|RU|ipv4|start|count|... -> CIDR; ipv6 уже с длиной префикса.
+ripe_to_cidr() {
+  awk -F'|' '
+    function ip2n(s,  a) { split(s, a, "."); return ((a[1]*256 + a[2])*256 + a[3])*256 + a[4] }
+    function n2ip(n) { return int(n/16777216)%256 "." int(n/65536)%256 "." int(n/256)%256 "." n%256 }
+    $2 == "RU" && ($7 == "allocated" || $7 == "assigned") {
+      if ($3 == "ipv6") { print $4 "/" $5; next }
+      if ($3 != "ipv4") next
+      start = ip2n($4); count = $5 + 0
+      while (count > 0) {
+        for (k = 32; k >= 0; k--) { size = 2^k; if (size <= count && start % size == 0) break }
+        print n2ip(start) "/" (32 - k)
+        start += size; count -= size
+      }
+    }'
+}
+
+update_ru() {
+  local tmp result=1
+  tmp=$(mktemp "$ETC/.ripe.XXXXXX") || return 1
+  if (set -o pipefail; curl -q -fsS --max-time 90 "$RIPE_URL" 2>>"$LOG" | ripe_to_cidr > "$tmp") &&
+     [ "$(wc -l < "$tmp")" -gt 1000 ] &&
+     chmod 644 "$tmp" &&
+     { ! armed || pfctl -q -a "$ANCHOR" -t ks_ru -T replace -f "$tmp" 2>>"$LOG"; } &&
+     mv -f "$tmp" "$RU"; then
+    log "RU-список обновлён: $(wc -l < "$RU" | tr -d ' ') сетей"
+    result=0
+  else
+    log "Не удалось обновить RU-список"
+  fi
+  rm -f "$tmp"
+  return "$result"
+}
+
+ru_stale() { [ ! -s "$RU" ] || [ -n "$(find "$RU" -mtime +7 2>/dev/null)" ]; }
+# в check: не чаще раза в час, если скачивание не удаётся
+ru_due() {
+  ru_stale || return 1
+  [ -n "$(find "$RUN/ks.ru.try" -mmin -60 2>/dev/null)" ] && return 1
+  touch "$RUN/ks.ru.try"
+}
+
+# ---------- команды ----------
+cmd_on() {
+  need_root on
+  if arm; then
+    rm -f "$OFF" "$UNTIL"
+    write_state on
+    log "включён"
+    echo "Kill switch ВКЛЮЧЁН."
+  else
+    write_state error
+    log "ошибка включения"
+    echo "ОШИБКА: правила не загрузились. Лог: $LOG"; exit 1
+  fi
+}
+
+cmd_off() {
+  need_root off
+  touch "$OFF"; rm -f "$UNTIL"
+  disarm
+  write_state off
+  log "выключен вручную"
+  echo "Kill switch ВЫКЛЮЧЕН до 'sudo ks on' или перезагрузки. Без VPN твой IP виден всем программам."
+}
+
+cmd_pause() {
+  need_root pause
+  local min="${1:-10}"
+  case "$min" in ''|*[!0-9]*) echo "Минуты числом: sudo ks pause 10"; exit 1;; esac
+  [ "$min" -ge 1 ] && [ "$min" -le 120 ] || { echo "От 1 до 120 минут"; exit 1; }
+  local until=$(( $(date +%s) + min * 60 ))
+  echo "$until" > "$UNTIL"; rm -f "$OFF"
+  disarm
+  write_state "pause $until"
+  log "пауза $min мин"
+  echo "ПАУЗА на $min мин (до $(date -r "$until" '+%H:%M')). Сейчас твой IP виден всем программам, включая агентов."
+  echo "Защита вернётся сама (если установлен LaunchDaemon) или командой: sudo ks on"
+}
+
+cmd_check() {   # LaunchDaemon, каждые 15 секунд
+  need_root check
+  [ -f "$OFF" ] && { write_state off; exit 0; }
+  if [ -s "$UNTIL" ]; then
+    if [ "$(date +%s)" -lt "$(cat "$UNTIL")" ]; then write_state "pause $(cat "$UNTIL")"; exit 0; fi
+    rm -f "$UNTIL"; log "пауза закончилась"
+  fi
+  if ! armed || ! pf_enabled; then
+    if arm; then log "правила восстановлены"; else write_state error; log "не удалось восстановить правила"; exit 1; fi
+  fi
+  write_state on
+  if [ ! -f "$STAMP" ] || [ -n "$(find "$STAMP" -mmin +10 2>/dev/null)" ]; then refresh_direct; fi
+  ru_due && update_ru
+  sub_due && update_subscription
+  return 0   # служба смотрит на код выхода: «не пора обновлять» не ошибка
+}
+
+# Узлы подписки: ks сам скачивает подписку (как v2rayN, тогда приходят ссылки, а не полные
+# конфиги), берёт адреса серверов и пропускает к ним программы напрямую. Тогда OneXraySE
+# может тестировать скорость любого узла и подключаться с первого раза при включённом ks.
+sub_due() {
+  [ -s "$SUBURL" ] || return 1
+  [ -n "$(find "$SUBHOSTS" -mmin -720 2>/dev/null)" ] && return 1
+  [ -n "$(find "$RUN/ks.sub.try" -mmin -30 2>/dev/null)" ] && return 1
+  touch "$RUN/ks.sub.try"
+}
+
+update_subscription() {
+  [ -s "$SUBURL" ] || { echo "URL подписки не задан: pbpaste | sudo ks subscription set"; return 1; }
+  local body hosts
+  body=$(curl -q -fsS --max-time 30 -A 'v2rayN/7.0' "$(cat "$SUBURL")" 2>>"$LOG") || { log "подписка: не удалось скачать"; return 1; }
+  # base64-список ссылок; если это не base64, берём как есть
+  if printf '%s' "$body" | tr -d '\n\r ' | base64 -D >/dev/null 2>&1 && ! printf '%s' "$body" | grep -q '://'; then
+    body=$(printf '%s' "$body" | tr -d '\n\r ' | base64 -D 2>/dev/null)
+  fi
+  hosts=$( { printf '%s\n' "$body" | grep -oE '^(vless|vmess|trojan|hysteria2|hy2|tuic|ss)://[^@]*@(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)' | sed -E 's/.*@//; s/[][]//g'
+             # JSON-конфиги и XHTTP extra в ссылках (downloadSettings.address, URL-кодировано)
+             printf '%s\n' "$body" | sed -e 's/+/ /g' -e 's/%22/"/g' -e 's/%3[Aa]/:/g' -e 's/%2[Cc]/,/g' -e 's/%7[Bb]/{/g' -e 's/%7[Dd]/}/g' -e 's/%20/ /g' \
+               | grep -oE '"address" *: *"[A-Za-z0-9.:-]+"' | sed -E 's/.*"([^"]+)"$/\1/'
+             # vmess://<base64 JSON> keeps the server in "add"
+             printf '%s\n' "$body" | sed -n 's|^vmess://||p' | while read -r b; do
+               printf '%s' "$b" | base64 -D 2>/dev/null | grep -oE '"add" *: *"[A-Za-z0-9.:-]+"' | sed -E 's/.*"([^"]+)"$/\1/'
+             done; } \
+           | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$|:.*:|^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$' | sort -u)
+  [ -n "$hosts" ] || { log "подписка: адресов серверов не найдено"; return 1; }
+  printf '%s\n' "$hosts" > "$SUBHOSTS"; chmod 644 "$SUBHOSTS"
+  log "подписка: $(printf '%s\n' "$hosts" | wc -l | tr -d ' ') адресов серверов"
+  if armed; then refresh_direct; fi
+  echo "Серверов подписки: $(printf '%s\n' "$hosts" | wc -l | tr -d ' ')"
+}
+
+cmd_subscription() {
+  case "${1:-status}" in
+    set) need_root subscription set
+         local url; url=$(head -1 | tr -d '[:space:]')
+         case "$url" in https://*) ;; *) echo "Нужен https:// URL на stdin: pbpaste | sudo ks subscription set"; return 1;; esac
+         ( umask 077; printf '%s\n' "$url" > "$SUBURL" ); chmod 600 "$SUBURL"
+         update_subscription;;
+    refresh) need_root subscription refresh; update_subscription;;
+    clear) need_root subscription clear; rm -f "$SUBURL" "$SUBHOSTS"; armed && refresh_direct; echo "URL подписки удалён";;
+    status) if [ -e "$SUBURL" ]; then echo "URL задан"; else echo "URL не задан"; fi
+            [ -s "$SUBHOSTS" ] && echo "Серверов: $(wc -l < "$SUBHOSTS" | tr -d ' '), обновлено $(stat -f '%Sm' "$SUBHOSTS")";;
+    *) echo "ks subscription [status|set|refresh|clear]"; return 1;;
+  esac
+}
+
+set_rule_flag() {
+  local command="$1" flag="$2" mode="$3" was=off
+  need_root "$command"
+  [ -f "$flag" ] && was=on
+  case "$mode" in
+    on) touch "$flag" || return 1;;
+    off) rm -f "$flag" || return 1;;
+    *) echo "sudo ks $command on|off"; return 1;;
+  esac
+  if armed && ! load_rules; then
+    if [ "$was" = on ]; then touch "$flag"; else rm -f "$flag"; fi
+    echo "Не удалось загрузить правила. Лог: $LOG"; return 1
+  fi
+  echo "$command: $mode"
+}
+
+cmd_status_json() {
+  local st state until=null vpn=false installed=false autostart=false pfx="" tun_ip client
+  local strict=false dns_guard=false ru_file_networks=null ru_updated=null trial_until=null
+  if [ -s "$TRIAL" ] && [ ! -f "$KEEP" ]; then
+    trial_until=$(cat "$TRIAL"); case "$trial_until" in ''|*[!0-9]*) trial_until=null;; esac
+    [ "$trial_until" != null ] && [ "$trial_until" -le "$(date +%s)" ] && trial_until=null
+  fi
+  [ -f "$STRICT" ] && strict=true
+  [ -f "$DNS_GUARD" ] && dns_guard=true
+  if [ -r "$RU" ]; then
+    ru_file_networks=$(wc -l < "$RU" | tr -d ' ')
+    [ -s "$RU" ] && ru_updated=$(stat -f %m "$RU" 2>/dev/null || echo null)
+  fi
+  st=$(cat "$STATE" 2>/dev/null || echo none)
+  case "$st" in
+    on|off|error) state=$st;;
+    pause*) state=pause; until=${st#pause }; case "$until" in ''|*[!0-9]*) until=null;; esac;;
+    *) state=not_installed;;
+  esac
+  tun_ip=$(tunnel_ip)
+  client=$(vpn_client)
+  [ -n "$tun_ip" ] && vpn=true
+  [ -x "$BIN" ] && [ -d "$ETC" ] && installed=true
+  guard_loaded && autostart=true
+  local protected=false exposed=false
+  [ "$state" = on ] && protected=true
+  [ $vpn = false ] && [ "$state" != on ] && exposed=true
+  if is_root; then
+    local pfon=false
+    pf_enabled && pfon=true
+    pfx=$(printf ',"pf_enabled":%s,"anchor_rules":%s,"ru_networks":%s' "$pfon" \
+      "$(pfctl -a "$ANCHOR" -sr 2>/dev/null | wc -l | tr -d ' ')" \
+      "$(pfctl -a "$ANCHOR" -t ks_ru -T show 2>/dev/null | wc -l | tr -d ' ')")
+  fi
+  local paused=false detail
+  [ "$state" = pause ] && paused=true
+  detail="Kill switch: $(cmd_status | head -1 | sed 's/^Kill switch: //'); VPN: $([ $vpn = true ] && echo подключён || echo отключён)"
+  printf '{"version":1,"installed":%s,"state":"%s","enabled":%s,"paused":%s,"vpn":%s,"pause_until":%s,"vpn_up":%s,"protected":%s,"ip_exposed":%s,"autostart":%s,"tun_ip":"%s","vpn_client":"%s","detail":"%s","strict":%s,"dns_guard":%s,"trial_until":%s,"ru_file_networks":%s,"ru_updated":%s%s}\n' \
+    "$installed" "$state" "$protected" "$paused" "$vpn" "$until" "$vpn" "$protected" "$exposed" "$autostart" "$tun_ip" "$client" "$detail" "$strict" "$dns_guard" "$trial_until" "$ru_file_networks" "$ru_updated" "$pfx"
+}
+
+cmd_status() {
+  [ "${1:-}" = --json ] && { cmd_status_json; return; }
+  local st; st=$(cat "$STATE" 2>/dev/null || echo "неизвестно (не установлен?)")
+  case "$st" in
+    on) echo "Kill switch: ВКЛ";;
+    off) echo "Kill switch: ВЫКЛ";;
+    pause*) echo "Kill switch: ПАУЗА до $(date -r "${st#pause }" '+%H:%M')";;
+    *) echo "Kill switch: $st";;
+  esac
+  local tun_ip; tun_ip=$(tunnel_ip)
+  if [ -n "$tun_ip" ]; then echo "VPN: подключён ($tun_ip)"; else echo "VPN: туннель 198.18.0.0/15 не найден"; fi
+  if is_root; then
+    echo "pf: $(pfctl -s info 2>/dev/null | awk '/^Status:/ {print $2}')"
+    echo "правила якоря: $(pfctl -a "$ANCHOR" -sr 2>/dev/null | wc -l | tr -d ' ')"
+    echo "RU-сетей: $(pfctl -a "$ANCHOR" -t ks_ru -T show 2>/dev/null | wc -l | tr -d ' ')  (файл от $(stat -f '%Sm' -t '%F' "$RU" 2>/dev/null))"
+    echo "direct: $(pfctl -a "$ANCHOR" -t ks_direct -T show 2>/dev/null | tr -s ' \n' ' ')"
+    echo "серверы VPN: $(pfctl -a "$ANCHOR" -t ks_servers -T show 2>/dev/null | tr -s ' \n' ' ')"
+    guard_loaded && echo "автозапуск: да" || echo "автозапуск: нет"
+  fi
+}
+
+# IPv4 в RU-списке? (awk, без root)
+in_ru() {
+  awk -v ip="$1" -F'/' '
+    function ip2n(s,  a) { split(s, a, "."); return ((a[1]*256 + a[2])*256 + a[3])*256 + a[4] }
+    BEGIN { n = ip2n(ip) }
+    $1 ~ /\./ { s = ip2n($1); sz = 2^(32 - $2); if (n >= s && n < s + sz) { found = 1; exit } }
+    END { exit found ? 0 : 1 }' "$RU"
+}
+
+reach() { curl -q --noproxy '*' -s -o /dev/null -m 8 -w '%{http_code}' "$1" 2>/dev/null; }
+
+test_dns() {
+  local resolvers server iface family answer potential=0
+  resolvers=$(scutil --dns 2>/dev/null | awk '/nameserver\[[0-9]+\]/{print $3}' | sort -u)
+  echo "DNS, настроенные резолверы macOS (включая scoped):"
+  if [ -z "$resolvers" ]; then echo "   Резолверы недоступны."; fi
+  while IFS= read -r server; do
+    [ -n "$server" ] || continue
+    case "$server" in *:*) family=-inet6;; *) family=-inet;; esac
+    iface=$(route -n get "$family" "$server" 2>/dev/null | awk '/interface:/{print $2; exit}')
+    printf '   %s: %s\n' "$server" "${iface:-маршрут неизвестен}"
+    case "$iface" in utun[0-9]*|lo0|'') ;; *) potential=1;; esac
+  done <<< "$resolvers"
+  if [ -f "$DNS_GUARD" ] && [ "$(cat "$STATE" 2>/dev/null)" = on ]; then
+    echo "   В конфигурации ks включена блокировка DNS на портах 53/853 вне туннеля."
+  elif [ "$potential" = 1 ]; then
+    echo "   ВНИМАНИЕ: у одного из резолверов маршрут вне туннеля. Возможен прямой DNS."
+  fi
+  echo "   Маршруты и настройки не подтверждают фактический путь DNS; для этого нужен захват пакетов."
+  if vpn_up; then
+    echo "   При VPN прямой DNS отдельно не проверялся."
+    [ "$potential" = 0 ] || { [ -f "$DNS_GUARD" ] && [ "$(cat "$STATE" 2>/dev/null)" = on ]; }
+    return $?
+  fi
+  [ "$(cat "$STATE" 2>/dev/null)" = on ] || { echo "   Kill switch выключен, прямой запрос пропущен."; return 1; }
+  answer=$(dig +time=2 +tries=1 +short @1.1.1.1 example.com A 2>/dev/null)
+  if [ -n "$answer" ]; then
+    echo "   Прямой UDP/DNS к 1.1.1.1 ответил."
+    return 1
+  fi
+  echo "   Прямой UDP/DNS к 1.1.1.1 не ответил."
+  if [ ! -f "$DNS_GUARD" ]; then
+    echo "   ВНИМАНИЕ: системный DNS по правилам может идти к провайдеру."
+  fi
+}
+
+capture_dns() (
+  need_root dns-capture
+  export LC_ALL=C
+  local tmp pid="" ready=0 i count filter
+  tmp=$(mktemp -d /var/run/ks.dns.XXXXXX) || return 2
+  trap '[ -z "$pid" ] || kill "$pid" 2>/dev/null; rm -rf "$tmp"' EXIT
+  filter=$(ifconfig -l | tr ' ' '\n' | awk '
+    !/^(lo[0-9]+|utun[0-9]+)$/ && /^[[:alnum:]]+$/ {
+      if (n++) printf " or "
+      printf "if=%s", $0
+    }')
+  [ -n "$filter" ] || { echo "Интерфейсы для захвата не найдены."; return 2; }
+  tcpdump -i pktap,all -Q "dir=out and ($filter)" -n -q -s 96 -l -c 25 \
+    '((udp or tcp) and (dst port 53 or dst port 853))' > "$tmp/packets" 2> "$tmp/status" &
+  pid=$!
+  for i in 1 2 3 4 5; do
+    if grep -q 'listening on' "$tmp/status"; then ready=1; break; fi
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.2
+  done
+  if [ "$ready" = 0 ]; then
+    echo "Захват DNS не запустился."
+    head -2 "$tmp/status"
+    return 2
+  fi
+  # Системный резолвер получает одно уникальное имя без данных пользователя.
+  dscacheutil -q host -a name "$(uuidgen | tr '[:upper:]' '[:lower:]').example.com" >/dev/null 2>&1 &
+  local lookup=$!
+  sleep 4
+  kill "$lookup" 2>/dev/null || true
+  kill -INT "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  pid=""
+  count=$(awk '/packets captured$/ {print $1}' "$tmp/status")
+  case "$count" in
+    0) echo "За 4 секунды прямых DNS-пакетов на 53/853 не замечено. DoH и другие интервалы этим тестом не проверены.";;
+    ''|*[!0-9]*) echo "Захват не вернул счётчик пакетов."; return 2;;
+    *) echo "ВНИМАНИЕ: исходящих пакетов на 53/853 вне utun/loopback: $count."; return 1;;
+  esac
+)
+
+cmd_test() {
+  if is_root; then echo "Запускай без sudo: root по правилам ходит везде, тест будет ложным."; exit 1; fi
+  local full=0
+  case "${1:-}" in --full) full=1;; --dns) test_dns; return $?;; esac
+  local fail=0 partial=0 code
+  cmd_status; echo
+  [ "$(cat "$STATE" 2>/dev/null)" = on ] || { echo "Защита не включена. Сетевые запросы пропущены."; return 1; }
+  echo "1) Адреса ИИ-сервисов не входят в разрешённые RU-сети:"
+  if [ -f "$STRICT" ]; then echo "   RU-исключение выключено строгим режимом"
+  elif [ ! -s "$RU" ]; then echo "   RU-список пуст, пропуск"; else
+    for h in api.anthropic.com claude.ai console.anthropic.com statsig.anthropic.com \
+             api.openai.com chatgpt.com auth.openai.com ab.chatgpt.com sentry.io opencode.ai models.dev; do
+      for ip in $(resolve_name "$h" | grep -E '^[0-9.]+$'); do
+        if in_ru "$ip"; then echo "   ПЛОХО: $h $ip в RU-списке"; fail=1; fi
+      done
+    done
+    [ $fail = 0 ] && echo "   OK"
+  fi
+  echo
+  if vpn_up; then
+    local ip
+    if ip=$(curl -q --noproxy '*' -fsS -m 8 https://ifconfig.me) && [ -n "$ip" ]; then
+      echo "2) VPN подключён. Выходной IP через туннель: $ip"
+    else
+      echo "2) VPN подключён, но выходной IP определить не удалось."; fail=1
+    fi
+    echo "   Главную проверку (защита без VPN) так не сделать: VPN заворачивает в туннель всё."
+    echo "   Для полной проверки отключи VPN в клиенте (Happ, OneXray), запусти 'ks test --full' и снова подключись."
+    if [ "$full" = 1 ]; then
+      local v6; v6=$(curl -q --noproxy '*' -6 -s -m 6 https://api64.ipify.org 2>/dev/null)
+      if [ -z "$v6" ]; then echo "   OK   IPv6 наружу нет (только IPv4 через туннель)"
+      elif [ "$v6" = "$ip" ]; then echo "   OK   IPv6-запрос вышел через VPN ($v6)"
+      else echo "   ?    IPv6 выход: $v6 (проверь, что это адрес VPN, а не твой)"; fi
+    fi
+    partial=1
+  else
+    echo "2) VPN выключен. Проверяю защиту:"
+    code=$(reach https://api.anthropic.com); if [ "$code" = 000 ]; then echo "   OK   api.anthropic.com недоступен"; else echo "   ПЛОХО api.anthropic.com ответил ($code): IP утекает"; fail=1; fi
+    code=$(reach https://ifconfig.me);       if [ "$code" = 000 ]; then echo "   OK   ifconfig.me недоступен";       else echo "   ПЛОХО ifconfig.me ответил ($code): IP утекает"; fail=1; fi
+    if [ ! -f "$STRICT" ]; then
+      code=$(reach https://ya.ru);             if [ "$code" != 000 ]; then echo "   OK   ya.ru открывается (RU напрямую)"; else echo "   ?    ya.ru не открылся (DNS или RU-список)"; fi
+    fi
+    local first_direct; first_direct=$(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$DIRECT" 2>/dev/null | grep -m1 -E '^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$')
+    if [ -n "$first_direct" ]; then
+      code=$(reach "https://$first_direct"); if [ "$code" != 000 ]; then echo "   OK   $first_direct доступен (исключение)"; else echo "   ?    $first_direct недоступен"; fi
+    fi
+    if [ "$full" = 1 ]; then
+      echo "3) Полная проверка без VPN:"
+      code=$(curl -q --noproxy '*' -6 -s -o /dev/null -m 6 -w '%{http_code}' https://ifconfig.co 2>/dev/null)
+      if [ "$code" = 000 ]; then echo "   OK   IPv6 наружу закрыт"; else echo "   ПЛОХО IPv6 ответил ($code)"; fail=1; fi
+      test_dns || fail=1
+      if [ -n "$(resolve_name example.com)" ]; then
+        echo "   i    имена резолвятся через системный DNS провайдера (_mdnsresponder): провайдер видит имена, но не соединения"
+      fi
+    fi
+  fi
+  echo
+  if [ $fail = 1 ]; then echo "ИТОГ: есть проблемы, см. выше"; exit 1; fi
+  if [ $partial = 1 ]; then echo "ИТОГ: частичная проверка пройдена, защиту без VPN не проверяли"
+  else echo "ИТОГ: утечек не найдено"; fi
+  if [ "$full" = 1 ]; then
+    echo
+    echo "Самая честная проверка: смотреть пакеты на физическом интерфейсе (Wi-Fi обычно en0):"
+    echo "  sudo tcpdump -ni en0 'not host <IP сервера VPN> and not net 192.168.0.0/16 and not net 10.0.0.0/8 and not net 172.16.0.0/12 and not port 67 and not port 68 and not ip6 multicast'"
+    echo "При включённом VPN там должно быть пусто (кроме LAN). Любой другой публичный адрес: разбираться."
+  fi
+}
+
+direct_entries() {
+  sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//; /^$/d' "$DIRECT"
+}
+
+valid_direct() {
+  local entry=$1
+  if [[ "$entry" =~ ^[0-9.]+(/[0-9]+)?$ || "$entry" == *:* ]]; then
+    [[ "$entry" =~ ^[0-9a-fA-F:.]+(/[0-9]+)?$ ]] &&
+      printf 'table <ks_direct> const { %s }\n' "$entry" | pfctl -n -a "$ANCHOR" -f - >/dev/null 2>&1
+  else
+    [[ "$entry" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*\.?$ ]]
+  fi
+}
+
+cmd_direct() {
+  local mode="${1:-list}" entry="${2:-}" tmp ips
+  case "$mode" in
+    list) direct_entries; return;;
+    add|del) need_root direct "$mode";;
+    *) echo "ks direct [list|add X|del X]"; return 1;;
+  esac
+  if [ -z "$entry" ] || [ "$#" -ne 2 ] || { [ "$mode" = add ] && ! valid_direct "$entry"; }; then
+    echo "Укажи один домен, IP или CIDR."; return 1
+  fi
+  tmp=$(mktemp "$ETC/.direct.XXXXXX") || return 1
+  if [ "$mode" = add ]; then
+    if ! { cat "$DIRECT" && { direct_entries | grep -qxF -- "$entry" || printf '\n%s\n' "$entry"; }; } > "$tmp"; then
+      rm -f "$tmp"; return 1
+    fi
+  else
+    if ! KS_DIRECT_ENTRY="$entry" awk '
+      { value = $0; sub(/#.*/, "", value); gsub(/^[[:space:]]+|[[:space:]]+$/, "", value) }
+      value != ENVIRON["KS_DIRECT_ENTRY"]
+    ' "$DIRECT" > "$tmp"; then
+      rm -f "$tmp"; return 1
+    fi
+  fi
+  ips=$(mktemp "$ETC/.ips.XXXXXX") || { rm -f "$tmp"; return 1; }
+  if resolve_to_ips "$tmp" > "$ips" && chmod 644 "$tmp" "$ips" &&
+     { ! armed || pfctl -q -a "$ANCHOR" -t ks_direct -T replace -f "$ips" 2>>"$LOG"; } &&
+     mv -f "$tmp" "$DIRECT" && mv -f "$ips" "$ETC/direct.ips"; then
+    echo "Direct $mode: $entry"
+  else
+    rm -f "$tmp" "$ips"
+    echo "Не удалось обновить прямые исключения. Лог: $LOG"; return 1
+  fi
+}
+
+# Диагностика: включить правила на ~15 с, проверить сеть от имени пользователя,
+# показать счётчики каждого правила, затем вернуть прежнее состояние.
+cmd_diag() {
+  need_root diag
+  local u="${SUDO_USER:-}" was; was=$(cat "$STATE" 2>/dev/null)
+  [ -n "$u" ] && [ "$u" != root ] || { echo "Запускай как: sudo ks diag (из своего пользователя)"; exit 1; }
+  ensure_files; refresh_direct 2>/dev/null
+  # страховка: если скрипт прервут, через 30 с правила снимутся
+  nohup /bin/bash -c "sleep 30; [ \"\$(cat '$STATE' 2>/dev/null)\" = on ] || pfctl -q -a '$ANCHOR' -F rules" >/dev/null 2>&1 &
+  echo "Включаю правила на ~15 секунд..."
+  arm || { echo "правила не загрузились"; disarm; exit 1; }
+  pfctl -q -a "$ANCHOR" -z 2>/dev/null
+  ifconfig pflog0 create 2>/dev/null
+  local t cap; cap=$(mktemp /tmp/ks.diag.XXXXXX)
+  tcpdump -n -e -l -i pflog0 > "$cap" 2>/dev/null & local tp=$!
+  for t in https://www.google.com/generate_204 https://ifconfig.me https://ya.ru; do
+    printf '  %-40s %s\n' "$t" "$(sudo -u "$u" curl -s -o /dev/null -m 6 -w '%{http_code}' "$t")"
+  done
+  sleep 8
+  kill "$tp" 2>/dev/null; wait "$tp" 2>/dev/null
+  echo; echo "Сработавшие правила (пакеты):"
+  pfctl -a "$ANCHOR" -vsr 2>/dev/null | awk '/^(pass|block)/ {r=$0} /Packets:/ {for (i = 1; i <= NF; i++) if ($i == "Packets:") n=$(i+1); if (n > 0) printf "  %8s  %s\n", n, r}'
+  echo; echo "Заблокировано за время теста (интерфейс, назначение, сколько раз):"
+  awk '/block out on/ {for (i = 1; i <= NF; i++) if ($i == "on") ifc=$(i+1); sub(":", "", ifc); for (i = 1; i <= NF; i++) if ($i == ">") { d=$(i+1); sub(/:$/, "", d) } c[ifc " -> " d]++}
+       END { for (k in c) printf "  %4d  %s\n", c[k], k }' "$cap" | sort -rn | head -20
+  [ -s "$cap" ] || echo "  ничего"
+  rm -f "$cap"
+  if [ "$was" = on ]; then echo; echo "Правила оставлены (до диагностики были включены)."
+  else disarm; echo; echo "Правила сняты, состояние как до диагностики ($was)."; fi
+}
+
+cmd_install() {
+  need_root install
+  local mode="${1:-}"
+  case "$mode" in ''|--disabled) ;; *) echo "sudo ./ks install [--disabled]"; return 1;; esac
+  for f in ks ks.pf local.ks.guard.plist; do [ -f "$SRC_DIR/$f" ] || { echo "нет $SRC_DIR/$f"; exit 1; }; done
+  ensure_files
+  install -o root -g wheel -m 755 "$SRC_DIR/ks" "$BIN"
+  install -o root -g wheel -m 644 "$SRC_DIR/ks.pf" "$RULES"
+  launchctl bootout "system/$OLD_LABEL" 2>/dev/null; rm -f "/Library/LaunchDaemons/$OLD_LABEL.plist"
+  if ! bundled_guard_loaded; then install -o root -g wheel -m 644 "$SRC_DIR/local.ks.guard.plist" "$PLIST"; fi
+  chown -R root:wheel "$ETC"; chmod 755 "$ETC"; chmod 644 "$RU" "$DIRECT" "$SERVERS" "$ETC/direct.ips" "$ETC/servers.ips"
+
+  echo "Проверка синтаксиса правил..."
+  load_rules --check || { echo "ОШИБКА синтаксиса pf, ничего не включено"; exit 1; }
+
+  # без пароля только безопасные команды (агенты не смогут снять защиту)
+  local tmp; tmp=$(mktemp)
+  echo "%admin ALL=(root) NOPASSWD: $BIN on, $BIN strict on, $BIN status, $BIN status --json, $BIN check, $BIN subscription refresh" > "$tmp"
+  if visudo -cf "$tmp" >/dev/null; then install -o root -g wheel -m 440 "$tmp" "$SUDOERS"; fi
+  rm -f "$tmp"
+
+  # Touch ID для sudo (официальный шаблон Apple), только если ещё не настроено
+  if [ ! -f /etc/pam.d/sudo_local ] && [ -f /etc/pam.d/sudo_local.template ]; then
+    sed 's/^#auth\([[:space:]]*sufficient[[:space:]]*pam_tid.so\)/auth\1/' /etc/pam.d/sudo_local.template > /etc/pam.d/sudo_local
+    chmod 444 /etc/pam.d/sudo_local
+    echo "Touch ID для sudo включён (/etc/pam.d/sudo_local)."
+  fi
+
+  if [ "$mode" = --disabled ]; then
+    cmd_off
+    echo "Обновление установлено. Пробный режим не запущен."
+    return 0
+  fi
+
+  echo "Скачиваю список российских сетей (RIPE)..."
+  update_ru
+  echo "RU-сетей: $(wc -l < "$RU" | tr -d ' ')"
+  # Служба сразу: самовосстановление уже в пробном режиме. Флаг off (конец пробного режима
+  # без keep) служба уважает, так что пробный откат работает как раньше.
+  if ! bundled_guard_loaded; then
+    launchctl bootout "system/$LABEL" 2>/dev/null
+    launchctl bootstrap system "$PLIST" 2>/dev/null
+  fi
+  cmd_trial
+  if ! guard_loaded; then
+    echo "ВНИМАНИЕ: служба $LABEL не запустилась. Системные настройки → Основные → Объекты входа и расширения:"
+    echo "разреши AI Kill Switch (или ks), затем: sudo ks keep"
+  fi
+}
+
+cmd_trial() {
+  need_root trial
+  rm -f "$KEEP"
+  cmd_on || exit 1
+  echo $(( $(date +%s) + TRIAL_SEC )) > "$TRIAL"; chmod 644 "$TRIAL"
+  nohup /bin/bash -c "unset KS_LOCK_HELD; sleep $TRIAL_SEC; [ -f '$KEEP' ] || '$BIN' off >/dev/null 2>&1" >/dev/null 2>&1 &
+  echo
+  echo "ПРОБНЫЙ режим: через $((TRIAL_SEC / 60)) мин kill switch выключится сам."
+  echo "Проверь сайты, Orca на телефоне, AirDrop. Если всё работает: sudo ks keep"
+}
+
+cmd_keep() {
+  need_root keep
+  touch "$KEEP"; rm -f "$TRIAL"
+  # Пробный период истёк, но пользователь уже проверил, что всё работает: включаем и оставляем.
+  if [ -f "$OFF" ]; then echo "Пробный период истёк, включаю защиту."; cmd_on || exit 1; fi
+  if bundled_guard_loaded; then
+    if launchctl print "system/$BUNDLED_LABEL" | grep -q 'last exit code = 0' && armed && pf_enabled; then
+      if launchctl print "system/$LABEL" >/dev/null 2>&1; then
+        launchctl bootout "system/$LABEL" || return 1
+      fi
+      rm -f "$PLIST"
+    else
+      echo "Новая служба ещё не подтвердила успешный запуск. Старая регистрация сохранена."
+      return 1
+    fi
+  fi
+  guard_loaded || launchctl bootstrap system "$PLIST" 2>/dev/null
+  if guard_loaded; then
+    echo "Оставлено. Автозапуск при загрузке и самовосстановление каждые 15 секунд включены."
+  else
+    echo "Защита включена, но служба $LABEL не запустилась: macOS запретила её в"
+    echo "Системные настройки → Основные → Объекты входа и расширения (строка ks). Включи её там и повтори: sudo ks keep"
+  fi
+}
+
+cmd_uninstall() {
+  need_root uninstall
+  if bundled_guard_loaded; then
+    echo "Сначала отключи фоновую службу AI Kill Switch в Объектах входа."
+    return 1
+  fi
+  launchctl bootout "system/$LABEL" 2>/dev/null; launchctl bootout "system/$OLD_LABEL" 2>/dev/null
+  rm -f "/Library/LaunchDaemons/$OLD_LABEL.plist"
+  disarm
+  pfctl -q -f /etc/pf.conf 2>/dev/null
+  rm -f "$PLIST" "$SUDOERS" "$STATE" "$OFF" "$UNTIL" "$KEEP" "$STAMP"
+  rm -rf "$ETC"
+  rm -f "$BIN"
+  echo "Удалено. Touch ID для sudo (/etc/pam.d/sudo_local) оставлен, удалить вручную при желании."
+}
+
+usage() {
+  cat <<EOF
+ks: kill switch для VPN на Xray (Happ, OneXray, OneXraySE)
+
+  ks status [--json]      состояние (с sudo подробнее; --json для программ)
+  ks test                 проверка утечек (без sudo; полная проверка при выключенном VPN)
+  ks test --dns           DNS-маршруты и предупреждения
+  sudo ks dns-capture    четырёхсекундный захват исходящих пакетов на 53/853 вне utun и loopback
+  sudo ks dns-guard on|off  блокировать DNS на портах 53/853 вне туннеля, пока ks включён
+  sudo ks on              включить
+  sudo ks off             выключить до перезагрузки
+  sudo ks pause [мин]     снять защиту на время (по умолчанию 10, макс 120)
+  sudo ks strict on|off   запретить / разрешить RU и адреса серверов без VPN
+  pbpaste | sudo ks subscription set   URL подписки: узлы будут доступны напрямую (тест скорости без VPN)
+  sudo ks subscription refresh|clear   обновить / удалить; ks subscription: статус
+  ks direct               список прямых исключений
+  sudo ks direct add X    добавить домен или IP напрямую (например свой сервер подписки)
+  sudo ks direct del X    убрать
+  sudo ks update-ru       обновить список российских сетей (сам раз в 7 дней)
+  sudo ./ks install [--disabled]  установка из исходников; --disabled оставляет защиту выключенной
+  sudo ks keep            подтвердить после пробного режима, включить автозапуск
+  sudo ks trial           повторить пробное включение на $((TRIAL_SEC / 60)) мин
+  sudo ks diag            диагностика: правила на 15 с, счётчики каждого правила
+  sudo ks uninstall       удалить всё
+EOF
+}
+
+# Serialize rules and config changes with the LaunchDaemon. Read-only commands don't wait.
+if is_root && [ "${KS_LOCK_HELD:-}" != 1 ]; then
+  case "${1:-} ${2:-}" in
+    "check ") export KS_LOCK_HELD=1; exec lockf -ks -t 0 "$LOCK" /bin/bash "$0" "$@";;
+    "on ") export KS_LOCK_HELD=1
+      lockf -k -t 8 "$LOCK" /bin/bash "$0" "$@"
+      result=$?
+      [ "$result" -ne 75 ] || echo "Фоновое обновление ещё занято. Повтори Turn On после его завершения."
+      exit "$result";;
+    off\ *|pause\ *|strict\ *|dns-guard\ *|update-ru\ *|direct\ add|direct\ del|subscription\ set|subscription\ refresh|subscription\ clear|install\ *|trial\ *|keep\ *|diag\ *|uninstall\ *)
+      export KS_LOCK_HELD=1; exec lockf -k "$LOCK" /bin/bash "$0" "$@";;
+  esac
+fi
+
+case "${1:-}" in
+  on) cmd_on;;
+  off) cmd_off;;
+  pause) cmd_pause "${2:-10}";;
+  check) cmd_check;;
+  status) cmd_status "${2:-}";;
+  test) cmd_test "${2:-}";;
+  strict) set_rule_flag strict "$STRICT" "${2:-}";;
+  dns-guard) set_rule_flag dns-guard "$DNS_GUARD" "${2:-}";;
+  dns-capture) capture_dns;;
+  direct) shift; cmd_direct "$@";;
+  subscription) shift; cmd_subscription "$@";;
+  install) cmd_install "${2:-}";;
+  trial) cmd_trial;;
+  keep) cmd_keep;;
+  update-ru) need_root update-ru; update_ru || { echo "Не удалось обновить список RIPE. Лог: $LOG"; exit 1; }; echo "RU-сетей: $(wc -l < "$RU" | tr -d ' ')";;
+  diag) cmd_diag;;
+  uninstall) cmd_uninstall;;
+  *) usage; [ -z "${1:-}" ] || exit 1;;
+esac

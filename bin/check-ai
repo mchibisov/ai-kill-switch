@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""check-ai: показывает, какие AI-клиенты ещё живы и куда они ходят по сети.
+
+Использование:
+  check-ai        сводка по приложениям
+  check-ai -v     плюс каждый процесс (PID, память, время работы)
+Код выхода: 0 если ничего не висит, 1 если что-то найдено.
+"""
+import ipaddress
+import os
+import re
+import subprocess
+import sys
+
+VERBOSE = "-v" in sys.argv[1:] or "--verbose" in sys.argv[1:]
+TTY = sys.stdout.isatty()
+
+# Порядок важен: первое совпадение задаёт группу.
+GROUPS = [
+    ("Claude Desktop",        r"/Claude\.app/|Claude Code URL Handler\.app/"),
+    ("ChatGPT / Codex Desktop", r"/ChatGPT\.app/|/Codex\.app/|Codex Computer Use\.app/|/Library/Application Support/Codex/"),
+    ("Orca",                  r"/Orca\.app/|/orca/(daemon|daemon-host)/|(^|/)orca$"),
+    ("OpenCode",              r"/OpenCode\.app/|(^|/)\.?opencode(/|$)"),
+    ("Kilo",                  r"/Kilo\.app/|(^|/)\.?kilo(code)?(/|$)"),
+    ("Herdr",                 r"/Herdr( Core)?\.app/|herdr"),
+    ("Codex CLI / daemon",    r"(^|/)\.?codex(/|$)|codex-"),
+    ("Claude Code CLI",       r"(^|/)claude(/|$)|claude-code|anthropic"),
+    ("Antigravity",           r"/Antigravity\.app/|/\.gemini/(bin/agy|antigravity)|(^|/)agy$|language_server_macos"),
+    ("Gemini CLI",            r"(^|/)gemini(/|$)|gemini-cli"),
+    ("Cursor",                r"/Cursor\.app/|cursor-agent"),
+    ("Windsurf",              r"/Windsurf\.app/|windsurf"),
+    ("LM Studio",             r"/LM Studio\.app/|(^|/)lms$|\.lmstudio/"),
+    ("Ollama",                r"/Ollama\.app/|(^|/)ollama( |$)"),
+    ("Copilot",               r"copilot-language-server|github-copilot|(^|/)copilot$"),
+    ("Прочие AI",             r"openai|paseo|heeler|(^|/)pi$"),
+]
+GROUPS = [(name, re.compile(rx, re.I)) for name, rx in GROUPS]
+INTERPRETERS = re.compile(r"^(node|bun|deno|python[0-9.]*|ruby|perl|sh|bash|zsh)$")
+SHELLS = re.compile(r"^(sh|bash|zsh)$")
+VPN_NETS = [ipaddress.ip_network("198.18.0.0/15"), ipaddress.ip_network("fc00::/7")]
+LOCAL_NETS = [ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128")]
+LAN_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                                              "169.254.0.0/16", "fe80::/10", "224.0.0.0/4", "ff00::/8")]
+KS_ETC = "/etc/ks"
+ACTIVE_STATES = {"ESTABLISHED", "SYN_RECEIVED"}
+_allowed = None
+
+
+_ks_on = None
+
+
+def ks_on():
+    """Kill switch really enforcing: pf enabled and the anchor armed (ks status --json, NOPASSWD).
+    The state file alone is not enough: pf may have been reset since it was written."""
+    global _ks_on
+    if _ks_on is None:
+        _ks_on = False
+        try:
+            r = subprocess.run(["sudo", "-n", "/usr/local/bin/ks", "status", "--json"],
+                               capture_output=True, text=True, timeout=10)
+            import json as _json
+            _ks_on = bool(_json.loads(r.stdout).get("protected"))
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    return _ks_on
+
+
+def allowed_nets():
+    """Where the kill switch lets programs go without the VPN: LAN, RU (RIPE), direct.conf, VPN servers."""
+    global _allowed
+    if _allowed is None:
+        _allowed = []
+        for f in ("ru.txt", "direct.ips", "servers.ips"):
+            try:
+                for line in open(os.path.join(KS_ETC, f)):
+                    try:
+                        _allowed.append(ipaddress.ip_network(line.strip(), strict=False))
+                    except ValueError:
+                        pass
+            except OSError:
+                pass
+    return _allowed
+
+
+def c(code, text):
+    return f"\033[{code}m{text}\033[0m" if TTY else text
+
+
+def run(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True).stdout
+
+
+def etime_seconds(s):
+    days, _, rest = s.partition("-") if "-" in s else ("0", "", s)
+    parts = [int(p) for p in rest.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    h, m, sec = parts
+    return int(days) * 86400 + h * 3600 + m * 60 + sec
+
+
+def human_age(sec):
+    d, sec = divmod(sec, 86400)
+    h, sec = divmod(sec, 3600)
+    m = sec // 60
+    if d:
+        return f"{d} д {h} ч"
+    if h:
+        return f"{h} ч {m} мин"
+    return f"{m} мин" if m else "<1 мин"
+
+
+def load_processes():
+    procs = {}
+    for line in run(["ps", "-axww", "-o", "pid=,ppid=,etime=,rss=,comm="]).splitlines():
+        f = line.split(None, 4)
+        if len(f) == 5:
+            procs[int(f[0])] = {"ppid": int(f[1]), "etime": etime_seconds(f[2]),
+                                "rss": int(f[3]), "comm": f[4], "args": ""}
+    for line in run(["ps", "-axww", "-o", "pid=,args="]).splitlines():
+        f = line.strip().split(None, 1)
+        if len(f) == 2 and int(f[0]) in procs:
+            procs[int(f[0])]["args"] = f[1]
+    return procs
+
+
+def identity(p):
+    """Что это за программа: путь исполняемого файла, а для интерпретаторов ещё и скрипт."""
+    comm = p["comm"]
+    text = comm
+    if INTERPRETERS.match(os.path.basename(comm)):
+        argv = p["args"].split()
+        script = next((a for a in argv[1:] if not a.startswith("-")), "")
+        text += " " + script
+    return text
+
+
+# MCP servers run as plain node/bun/python (nvm, uv). After their app quits they stay with PPID 1
+# and match no app path, so they are recognised by interpreter + MCP markers in the arguments.
+ORPHAN_MCP = re.compile(r"(^|[/@_-])mcp([/@_.-]|$)|modelcontextprotocol|serena|context7|playwright-mcp", re.I)
+
+
+def orphan_mcp(p):
+    return p.get("ppid") == 1 and INTERPRETERS.match(os.path.basename(p["comm"]) or "") \
+        and not SHELLS.match(os.path.basename(p["comm"])) and ORPHAN_MCP.search(p["args"])
+
+
+def classify(p):
+    text = identity(p)
+    for name, rx in GROUPS:
+        if rx.search(text):
+            return name
+    if orphan_mcp(p):
+        return "Осиротевшие MCP-серверы"
+    return None
+
+
+def short_name(p):
+    comm = p["comm"]
+    m = re.findall(r"([^/]+)\.app/", comm)
+    base = os.path.basename(comm)
+    if m and m[-1] != base:
+        return f"{m[-1]} › {base}"
+    if INTERPRETERS.match(base) and not SHELLS.match(base):
+        argv = p["args"].split()
+        script = os.path.basename(next((a for a in argv[1:] if not a.startswith("-")), ""))
+        if script and script != base:
+            return f"{base} {script}"
+    return base
+
+
+def in_nets(addr, nets):
+    try:
+        ip = ipaddress.ip_address(addr.strip("[]").split("%")[0])
+    except ValueError:
+        return False
+    return any(ip in n for n in nets)
+
+
+def split_hostport(s):
+    host, _, port = s.rpartition(":")
+    return host, port
+
+
+def network(pids):
+    stats = {}
+    if not pids:
+        return stats
+    out = run(["lsof", "-nP", "-a", "-i", "-p", ",".join(map(str, pids))])
+    for line in out.splitlines()[1:]:
+        f = line.split()
+        if len(f) < 9:
+            continue
+        pid = int(f[1])
+        name = " ".join(f[8:])
+        s = stats.setdefault(pid, {"vpn": set(), "direct": set(), "allowed": set(), "blocked": set(), "listen": 0})
+        if "(LISTEN)" in name:
+            s["listen"] += 1
+            continue
+        if "->" not in name:
+            continue
+        m = re.search(r"\(([A-Z_]+)\)$", name)
+        state = m.group(1) if m else ""  # UDP has no state
+        local, remote = name.split(" ")[0].split("->")
+        lhost, _ = split_hostport(local)
+        rhost, rport = split_hostport(remote)
+        if in_nets(rhost, LOCAL_NETS) or in_nets(rhost, LAN_NETS):
+            continue  # inside the computer or the home network: no public IP exposure
+        key = f"{rhost}:{rport}"
+        if in_nets(lhost, VPN_NETS):
+            s["vpn"].add(key)
+        elif state == "SYN_SENT":
+            s["blocked"].add(key)          # attempt that never connected (pf answered with a reset)
+        elif state and state not in ACTIVE_STATES:
+            continue                        # closing socket, no traffic
+        elif in_nets(rhost, allowed_nets()):
+            s["allowed"].add(key)          # RU, direct.conf, VPN server: allowed by design, but the real IP is seen
+        elif ks_on():
+            s["blocked"].add(key)          # pf drops every packet of it (rules keep no state)
+        else:
+            s["direct"].add(key)           # real leak: kill switch off and VPN not used
+    return stats
+
+
+def scheduled_jobs():
+    rx = re.compile(r"claude|codex|openai|anthropic|chatgpt|opencode|kilo|orca|herdr", re.I)
+    found = []
+    for d in (os.path.expanduser("~/Library/LaunchAgents"), "/Library/LaunchAgents", "/Library/LaunchDaemons"):
+        try:
+            for f in sorted(os.listdir(d)):
+                if f.endswith(".plist") and rx.search(f):
+                    found.append(os.path.join(d, f).replace(os.path.expanduser("~"), "~"))
+        except OSError:
+            pass
+    return found
+
+
+def main():
+    procs = load_processes()
+    me = os.getpid()
+    skip = {me}
+    for pid, p in procs.items():  # ps/lsof, запущенные этим скриптом
+        if p["ppid"] == me:
+            skip.add(pid)
+
+    group_of = {}
+    for pid, p in procs.items():
+        if pid not in skip:
+            g = classify(p)
+            if g:
+                group_of[pid] = g
+    # Потомки AI-процессов (MCP-серверы, shell, node) считаются частью того же приложения.
+    for pid in procs:
+        if pid in group_of or pid in skip:
+            continue
+        cur, seen = procs[pid]["ppid"], set()
+        while cur in procs and cur not in seen and cur > 1:
+            seen.add(cur)
+            if cur in group_of:
+                group_of[pid] = group_of[cur]
+                break
+            cur = procs[cur]["ppid"]
+
+    if "--count" in sys.argv[1:]:
+        print(len(group_of))
+        return 0 if not group_of else 1
+
+    net = network(sorted(group_of))
+    order = [name for name, _ in GROUPS] + ["Осиротевшие MCP-серверы"]
+    groups = {}
+    for pid, g in group_of.items():
+        groups.setdefault(g, []).append(pid)
+
+    if "--json" in sys.argv[1:]:
+        import json
+        out = []
+        for g in sorted(groups, key=order.index):
+            pids = groups[g]
+            out.append({
+                "name": g, "processes": len(pids),
+                "mb": sum(procs[p]["rss"] for p in pids) // 1024,
+                "age": max(procs[p]["etime"] for p in pids),
+                "vpn": len(set().union(*(net.get(p, {}).get("vpn", set()) for p in pids))),
+                "direct": len(set().union(*(net.get(p, {}).get("direct", set()) for p in pids))),
+                "allowed": len(set().union(*(net.get(p, {}).get("allowed", set()) for p in pids))),
+                "blocked": len(set().union(*(net.get(p, {}).get("blocked", set()) for p in pids))),
+            })
+        print(json.dumps({"total": len(group_of), "groups": out,
+                          "direct": sum(g["direct"] for g in out),
+                          "allowed": sum(g["allowed"] for g in out),
+                          "blocked": sum(g["blocked"] for g in out),
+                          "ks_on": ks_on()}, ensure_ascii=False))
+        return 0 if not group_of else 1
+
+    print(c("1", "check-ai") + c("2", "  AI-процессы и их сеть"))
+    print()
+    total_direct = 0
+    if not groups:
+        print("  " + c("32", "●") + " AI-процессов нет")
+    for g in sorted(groups, key=order.index):
+        pids = groups[g]
+        rss = sum(procs[p]["rss"] for p in pids) // 1024
+        age = max(procs[p]["etime"] for p in pids)
+        vpn = set().union(*(net.get(p, {}).get("vpn", set()) for p in pids))
+        direct = set().union(*(net.get(p, {}).get("direct", set()) for p in pids))
+        listen = sum(net.get(p, {}).get("listen", 0) for p in pids)
+        allowed = set().union(*(net.get(p, {}).get("allowed", set()) for p in pids))
+        blocked = set().union(*(net.get(p, {}).get("blocked", set()) for p in pids))
+        total_direct += len(direct)
+        dot = c("31", "●") if direct else c("33", "●")
+        netinfo = []
+        if vpn:
+            netinfo.append(c("33", f"{len(vpn)} через VPN"))
+        if direct:
+            netinfo.append(c("1;31", f"{len(direct)} МИМО VPN"))
+        if allowed:
+            netinfo.append(c("35", f"{len(allowed)} напрямую с реальным IP (RU / сервер VPN / direct.conf)"))
+        if blocked:
+            netinfo.append(c("2", f"{len(blocked)} заблокировано kill switch"))
+        if listen:
+            netinfo.append(c("2", f"слушает {listen} порт(а)"))
+        print(f"  {dot} {c('1', g):<34} {len(pids):>3} проц  {rss:>6} МБ  {human_age(age):>9}"
+              + (f"   {', '.join(netinfo)}" if netinfo else ""))
+        if VERBOSE:
+            for p in sorted(pids, key=lambda x: -procs[x]["rss"]):
+                pr = procs[p]
+                n = net.get(p, {})
+                extra = ""
+                if n.get("direct"):
+                    extra = c("31", "  мимо VPN: " + ", ".join(sorted(n["direct"])[:3]))
+                elif n.get("vpn"):
+                    extra = c("2", f"  соединений: {len(n['vpn'])}")
+                print(c("2", f"      {p:>6}  {pr['rss'] // 1024:>5} МБ  {human_age(pr['etime']):>9}  ")
+                      + short_name(pr) + extra)
+
+    jobs = scheduled_jobs()
+    if jobs:
+        print()
+        print(c("2", "  Запуск по расписанию / при входе (сами стартуют позже):"))
+        for j in jobs:
+            print(c("2", f"    · {j}"))
+
+    print()
+    if not groups:
+        print("  " + c("1;32", "Чисто. Можно выключать VPN."))
+        return 0
+    n = sum(len(v) for v in groups.values())
+    if total_direct:
+        print("  " + c("1;31", f"Внимание: {total_direct} соединений идут МИМО VPN прямо сейчас."))
+    print("  " + c("1;33", f"Висит {n} процессов в {len(groups)} приложениях.")
+          + c("2", " Закрой их (или «AI выкл») перед отключением VPN. Подробно: check-ai -v"))
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

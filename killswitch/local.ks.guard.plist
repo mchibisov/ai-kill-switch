@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.ks.guard</string>
+  <!-- Show the daemon under the AI Kill Switch app in Login Items instead of a separate "ks" row. -->
+  <key>AssociatedBundleIdentifiers</key>
+  <array><string>local.ai-kill-switch</string></array>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/ks</string>
+    <string>check</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>15</integer>
+  <key>StandardOutPath</key><string>/var/log/ks.log</string>
+  <key>StandardErrorPath</key><string>/var/log/ks.log</string>
+</dict>
+</plist>
