@@ -49,8 +49,11 @@ curl -fsSL https://raw.githubusercontent.com/mchibisov/ai-kill-switch/main/insta
 Или через Homebrew:
 
 ```bash
-brew install --cask mchibisov/tap/ai-kill-switch
+brew tap mchibisov/tap && brew trust mchibisov/tap
+brew install --cask ai-kill-switch
 ```
+
+Homebrew 7 и новее просит один раз явно доверять стороннему tap (`brew trust`).
 
 Установщик проверяет контрольную сумму и подпись, кладёт приложение в «Программы» и открывает его. Gatekeeper ничего не спрашивает. Дальше:
 

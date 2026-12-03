@@ -19,8 +19,11 @@ curl -fsSL https://raw.githubusercontent.com/mchibisov/ai-kill-switch/main/insta
 Или через Homebrew:
 
 ```bash
-brew install --cask mchibisov/tap/ai-kill-switch
+brew tap mchibisov/tap && brew trust mchibisov/tap
+brew install --cask ai-kill-switch
 ```
+
+Homebrew 7 и новее просит один раз явно доверять стороннему tap (`brew trust`).
 
 2. Приложение откроется, в строке меню появится щит. Откройте его и нажмите **Install Kill Switch…**, введите пароль администратора.
 3. Включится пробный режим на 3 минуты. Проверьте, что сайты открываются, затем нажмите **Keep Protection**. Если ничего не нажать, защита сама выключится: так нельзя остаться без интернета из-за ошибки.
