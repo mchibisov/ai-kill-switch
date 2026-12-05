@@ -13,14 +13,14 @@ AI Kill Switch не даёт Claude, ChatGPT, Codex и другим AI-прог�
 1. В Терминале одна команда:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mchibisov/ai-kill-switch/main/install.sh | bash
+curl -fsSL https://github.com/mchibisov/ai-kill-switch/releases/latest/download/install.sh | bash
 ```
 
 Или через Homebrew:
 
 ```bash
 brew tap mchibisov/tap && brew trust mchibisov/tap
-brew install --cask ai-kill-switch
+brew install --cask --appdir=/Applications ai-kill-switch
 ```
 
 Homebrew 7 и новее просит один раз явно доверять стороннему tap (`brew trust`).
@@ -29,7 +29,14 @@ Homebrew 7 и новее просит один раз явно доверять 
 3. Включится пробный режим на 3 минуты. Проверьте, что сайты открываются, затем нажмите **Keep Protection**. Если ничего не нажать, защита сама выключится: так нельзя остаться без интернета из-за ошибки.
 4. Пользуетесь Happ, INCY или OneXray из App Store: **Settings → VPN → Subscription**, вставьте ссылку подписки (раздел «Подписка» ниже). Приложение само напомнит, если подписки нет.
 
-При установке через curl или Homebrew macOS не спрашивает «Всё равно открыть». Если вы скачали архив браузером: Системные настройки → Конфиденциальность и безопасность → **Всё равно открыть**.
+Приложение устанавливается в `/Applications` («Программы»). Если устанавливаете вручную, скачайте [AIKillSwitch.zip](https://github.com/mchibisov/ai-kill-switch/releases/latest/download/AIKillSwitch.zip), распакуйте и перенесите приложение в «Программы». Если macOS заблокирует запуск, откройте Системные настройки → Конфиденциальность и безопасность → **Всё равно открыть**.
+
+### Переход с копии из /Library
+
+1. В старом приложении отключите **Settings → About → Launch at login** и выйдите. Если осталась старая запись в Системных настройках → Основные → Объекты входа, удалите её там.
+2. Запустите команду установки через curl выше. Она запросит пароль администратора, установит приложение в `/Applications` и удалит старую копию и её резервную копию из `/Library`. Настройки `ks` сохранятся.
+3. Если установщик обнаружит старую фоновую службу **AI Kill Switch**, отключите её в разделе фоновой активности в «Объектах входа» и повторите команду. После переноса верните отдельную службу `ks` командой `sudo "/Applications/AI Kill Switch.app/Contents/Resources/killswitch/ks" install`, а затем проверьте сайты и нажмите **Keep Protection**.
+4. Чтобы запускать новую копию при входе, включите **Launch at login** в её настройках.
 
 ## Значок в строке меню
 
@@ -154,8 +161,9 @@ Happ, INCY и OneXray из App Store подключаются к сервера�
 
 ## Удаление
 
-1. `sudo ks uninstall` в Терминале.
-2. Выйдите из AI Kill Switch и удалите его из папки «Программы» (или `brew uninstall --cask ai-kill-switch`).
+1. Отключите **Launch at login** в настройках AI Kill Switch и выйдите из приложения.
+2. Выполните `sudo ks uninstall` в Терминале.
+3. Удалите приложение из папки «Программы» или выполните `brew uninstall --cask ai-kill-switch`.
 
 ## Конфиденциальность
 

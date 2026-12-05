@@ -438,9 +438,6 @@ struct SettingsTab: View {
             if store.launchAtLogin == .requiresApproval {
                 hint("Allow AI Kill Switch in System Settings → General → Login Items.")
             }
-            if store.canRegisterGuard, store.startupGuard != .enabled {
-                Button("Enable Protection at Startup") { store.registerStartupGuard() }
-            }
             if let error = store.loginError {
                 Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red).font(.callout)
             }

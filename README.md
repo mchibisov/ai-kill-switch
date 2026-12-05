@@ -43,31 +43,33 @@ AI Kill Switch закрывает эту дыру на уровне систем
 ## Установка
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mchibisov/ai-kill-switch/main/install.sh | bash
+curl -fsSL https://github.com/mchibisov/ai-kill-switch/releases/latest/download/install.sh | bash
 ```
 
 Или через Homebrew:
 
 ```bash
 brew tap mchibisov/tap && brew trust mchibisov/tap
-brew install --cask ai-kill-switch
+brew install --cask --appdir=/Applications ai-kill-switch
 ```
 
 Homebrew 7 и новее просит один раз явно доверять стороннему tap (`brew trust`).
 
-Установщик проверяет контрольную сумму и подпись, кладёт приложение в «Программы» и открывает его. Gatekeeper ничего не спрашивает. Дальше:
+Установщик проверяет контрольную сумму и подпись, кладёт приложение в `/Applications` («Программы») и открывает его. Gatekeeper ничего не спрашивает. Дальше:
 
 1. Щит в строке меню → **Install Kill Switch…** → пароль администратора.
 2. 3 минуты пробного режима: проверьте, что сайты открываются, и нажмите **Keep Protection**. Не нажали: защита выключится сама.
 3. Пользуетесь Happ, INCY или OneXray из App Store: **Settings → VPN → Subscription**, вставьте ссылку подписки.
 
-**Или скачайте** `AIKillSwitch.zip` из [Releases](https://github.com/mchibisov/ai-kill-switch/releases/latest). Приложение не нотаризовано Apple: при скачивании браузером macOS попросит Системные настройки → Конфиденциальность и безопасность → **Всё равно открыть**.
+**Или скачайте** [AIKillSwitch.zip](https://github.com/mchibisov/ai-kill-switch/releases/latest/download/AIKillSwitch.zip), распакуйте и переместите приложение в `/Applications`. Приложение не нотаризовано Apple: при скачивании браузером macOS попросит Системные настройки → Конфиденциальность и безопасность → **Всё равно открыть**.
 
 **Или соберите сами** (нужны только Command Line Tools: `xcode-select --install`):
 
 ```bash
 git clone https://github.com/mchibisov/ai-kill-switch.git && cd ai-kill-switch && app/build.sh
 ```
+
+Если у вас есть копия в `/Library`, используйте установщик из релиза для [переноса в «Программы»](docs/MANUAL.md#переход-с-копии-из-library).
 
 ## Требования
 

@@ -3,7 +3,7 @@
 // base64url(payload).base64url(Ed25519). Only the signed payload is trusted. The zip it names
 // must match size and sha256, unpack to a valid bundle of that exact version, and be newer
 // than this app. A user-writable bundle is swapped in place atomically and a helper relaunches
-// it, putting the old one back if the new one does not start. The root-owned copy in /Library
+// it, putting the old one back if the new one does not start. A root-owned copy in /Applications
 // is replaced through an administrator prompt.
 import AppKit
 import CryptoKit
@@ -40,7 +40,7 @@ enum Updater {
     static let appName = "AI Kill Switch.app"
     static let bundleID = "local.ai-kill-switch"
     static let manifestURL = URL(string: "https://github.com/mchibisov/ai-kill-switch/releases/latest/download/latest.json")!
-    static var destination: URL { Bundle.main.bundleURL }
+    static let destination = URL(fileURLWithPath: "/Applications", isDirectory: true).appendingPathComponent(appName)
     static var currentVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0" }
     static var currentBuild: String { Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0" }
     static let supportDir = NSHomeDirectory() + "/Library/Application Support/ai-kill-switch"
