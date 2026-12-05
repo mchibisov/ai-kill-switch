@@ -69,6 +69,23 @@ if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
     app.run()
 }
 
+let app = NSApplication.shared
+let bundlePath = Bundle.main.bundleURL.resolvingSymlinksInPath().path
+let installPath = Updater.destination.path
+if bundlePath != installPath {
+    let alert = NSAlert()
+    alert.messageText = "Install AI Kill Switch in Applications"
+    alert.informativeText = bundlePath.hasPrefix("/Library/")
+        ? "Run the release installer to move this copy to \(installPath)."
+        : "Move AI Kill Switch.app to /Applications, then open it there."
+    alert.addButton(withTitle: "OK")
+    alert.addButton(withTitle: "Installation Guide")
+    if alert.runModal() == .alertSecondButtonReturn {
+        NSWorkspace.shared.open(URL(string: "https://github.com/mchibisov/ai-kill-switch/releases/latest")!)
+    }
+    exit(0)
+}
+
 // One instance only: a second copy (login item plus a manual start) quits at once.
 // The old build (AIControl, bundle id local.ai-control, until 01.12.2026) is closed too.
 for old in NSRunningApplication.runningApplications(withBundleIdentifier: "local.ai-control") {
@@ -80,7 +97,6 @@ if let id = Bundle.main.bundleIdentifier,
     exit(0)
 }
 
-let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)

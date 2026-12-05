@@ -2,9 +2,12 @@
 # Build AI Kill Switch (menu bar app) into /Applications/AI Kill Switch.app and restart it.
 #   app/build.sh            build, install, restart
 #   app/build.sh --no-run   build into build/ only
-#   app/build.sh --system   install or update the root-owned copy in /Library (startup protection)
 #   app/build.sh --release  build zips, checksums and the signed latest.json for a GitHub release into build/dist
 set -euo pipefail
+case "${1:-}" in
+  ""|--no-run|--release) ;;
+  *) echo "Usage: app/build.sh [--no-run|--release]" >&2; exit 1 ;;
+esac
 ROOT="${0:A:h:h}"
 VERSION=$(tr -d '[:space:]' < "$ROOT/VERSION")
 BUILD=$(date -u +%y%m%d%H%M)
@@ -63,54 +66,8 @@ if [[ "${1:-}" == "--release" ]]; then
   node "$ROOT/scripts/sign-update.js" "${UPDATE_KEY:-$HOME/.config/ai-kill-switch/update-private.key}" "$D/AIKillSwitch-$VERSION.zip" \
     "$VERSION" "$BUILD" "14.0" "https://github.com/mchibisov/ai-kill-switch/releases/download/v$VERSION/AIKillSwitch-$VERSION.zip" \
     "$ROOT/scripts/release-notes.json" "$D/latest.json" >/dev/null
+  cp "$ROOT/install.sh" "$D/install.sh"
   ls -1 "$D"
   exit 0
 fi
-if [[ "${1:-}" == "--system" ]]; then
-  installer=$(cat <<'INSTALL'
-set -eu
-export PATH=/usr/bin:/bin:/usr/sbin:/sbin
-dest="/Library/AI Kill Switch.app"
-stage=$(mktemp -d /Library/.ai-kill-switch.XXXXXX)
-# if anything fails after the old copy was moved aside, put it back before cleaning up
-trap 'if [ ! -e "$dest" ] && [ -e "$stage/previous.app" ]; then mv "$stage/previous.app" "$dest"; fi; rm -rf "$stage"' EXIT
-staged="$stage/AI Kill Switch.app"
-ditto "$1" "$staged"
-chown -R root:wheel "$staged"
-chmod -RN "$staged"
-chmod -R go-w "$staged"
-codesign --verify --deep --strict "$staged"
-if [ -L "$dest" ]; then
-  echo "Refusing to replace a symlink: $dest" >&2
-  exit 1
-fi
-if [ -e "$dest" ]; then
-  mv "$dest" "$stage/previous.app"
-fi
-mv "$staged" "$dest"
-INSTALL
-)
-  /usr/bin/osascript - "$installer" "$OUT" <<'APPLESCRIPT'
-on run argv
-    set commandText to "/bin/bash -c " & quoted form of item 1 of argv & " install " & quoted form of item 2 of argv
-    do shell script commandText with administrator privileges
-end run
-APPLESCRIPT
-  pkill -x AIKillSwitch 2>/dev/null || true
-  sleep 0.5
-  open "/Library/AI Kill Switch.app"
-  echo "Installed and started /Library/AI Kill Switch.app"
-  exit 0
-fi
-if [[ -d "/Library/AI Kill Switch.app" ]]; then
-  echo "The root-owned copy /Library/AI Kill Switch.app is installed: update it with app/build.sh --system" >&2
-  exit 1
-fi
-pkill -x AIKillSwitch 2>/dev/null || true
-pkill -x AIControl 2>/dev/null || true   # old name (until 01.12.2026)
-DEST="/Applications/AI Kill Switch.app"
-rm -rf "$DEST"
-ditto "$OUT" "$DEST"
-rm -rf "$HOME/Applications/AIControl.app" "/Applications/AIControl.app" "$ROOT/build/AIControl.app"   # old name and locations
-open "$DEST"
-echo "installed and started: $DEST"
+exec /bin/bash "$ROOT/install.sh" --local-app "$OUT"

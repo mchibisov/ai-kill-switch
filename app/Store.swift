@@ -80,9 +80,6 @@ final class Store: ObservableObject {
     @Published private(set) var checkDate: Date?
     @Published private(set) var checking = false
     @Published private(set) var launchAtLogin: SMAppService.Status = .notRegistered
-    @Published private(set) var startupGuard: SMAppService.Status = .notRegistered
-    private let guardService = SMAppService.daemon(plistName: "local.ai-kill-switch.guard.plist")
-    var canRegisterGuard: Bool { Bundle.main.bundleURL.resolvingSymlinksInPath().path == "/Library/AI Kill Switch.app" }
     @Published private(set) var loginError: String?
     @Published private(set) var notificationsDenied = false
 
@@ -536,22 +533,9 @@ final class Store: ObservableObject {
 
     func refreshAppSettings() {
         launchAtLogin = SMAppService.mainApp.status
-        startupGuard = guardService.status
         notifications.getNotificationSettings { [weak self] settings in
             DispatchQueue.main.async { self?.notificationsDenied = settings.authorizationStatus == .denied }
         }
-    }
-
-    func registerStartupGuard() {
-        guard canRegisterGuard else { return }
-        loginError = nil
-        do {
-            if guardService.status == .notRegistered { try guardService.register() }
-            if guardService.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
-        } catch {
-            loginError = error.localizedDescription
-        }
-        refreshAppSettings()
     }
 
     func setLaunchAtLogin(_ on: Bool) {
