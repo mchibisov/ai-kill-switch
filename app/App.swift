@@ -17,6 +17,8 @@ func raise(_ alert: NSAlert) {
         window.setFrameOrigin(NSPoint(x: area.midX - window.frame.width / 2,
                                       y: area.midY - window.frame.height / 2))
     }
+    // Choose the display before AppKit applies its above-center dialog placement.
+    window.center()
     window.level = .modalPanel
     window.orderFrontRegardless()
 }
@@ -28,7 +30,6 @@ func askMinutes(_ title: String, _ text: String, max: Int) -> Int? {
 
 /// Asks for a whole number (1...max) of `unit`. Returns nil on Cancel or bad input.
 func askNumber(_ title: String, _ text: String, unit: String, max: Int) -> Int? {
-    NSApp.activate()
     let alert = NSAlert()
     alert.messageText = title
     alert.informativeText = text
@@ -47,7 +48,6 @@ func askNumber(_ title: String, _ text: String, unit: String, max: Int) -> Int? 
 /// Native alert. The first button is the default (Return); a button titled "Cancel" also answers Esc.
 func ask(_ title: String, _ text: String, buttons: [String], icon: NSImage? = nil,
          style: NSAlert.Style = .informational) -> String {
-    NSApp.activate()
     let alert = NSAlert()
     alert.messageText = title
     alert.informativeText = text
@@ -352,7 +352,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     func ksDisable(_ requested: String?) {
         guard !busy, store.working == nil, !store.checking else { return }
         beginWork("Checking AI processes")
-        runTool("check-ai", ["--json"]) { [weak self] r in
+        runTool("check-ai", ["--json", "--omit-ks-status"]) { [weak self] r in
             guard let self else { return }
             self.endWork()
             guard let total = r.json?["total"] as? Int else {

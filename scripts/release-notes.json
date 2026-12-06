@@ -1,4 +1,4 @@
 {
-  "en": "AI Kill Switch installs in /Applications. The release installer moves old copies from /Library. Startup protection runs through the separate ks service.",
-  "ru": "AI Kill Switch устанавливается в /Applications. Установщик из релиза переносит старые копии из /Library. За защиту при старте отвечает отдельная служба ks."
+  "en": "Background monitoring uses less CPU while keeping the same check intervals. Dialogs open above the center of the screen, following macOS placement.",
+  "ru": "Фоновый мониторинг меньше нагружает процессор при прежней частоте проверок. Диалоги открываются чуть выше центра экрана по стандарту macOS."
 }

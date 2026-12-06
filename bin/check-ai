@@ -69,17 +69,30 @@ def allowed_nets():
     """Where the kill switch lets programs go without the VPN: LAN, RU (RIPE), direct.conf, VPN servers."""
     global _allowed
     if _allowed is None:
-        _allowed = []
+        _allowed = {4: {}, 6: {}}
         for f in ("ru.txt", "direct.ips", "servers.ips"):
             try:
-                for line in open(os.path.join(KS_ETC, f)):
-                    try:
-                        _allowed.append(ipaddress.ip_network(line.strip(), strict=False))
-                    except ValueError:
-                        pass
+                with open(os.path.join(KS_ETC, f)) as entries:
+                    for line in entries:
+                        try:
+                            net = ipaddress.ip_network(line.strip(), strict=False)
+                        except ValueError:
+                            continue
+                        host_bits = net.max_prefixlen - net.prefixlen
+                        prefixes = _allowed[net.version].setdefault(host_bits, set())
+                        prefixes.add(int(net.network_address) >> host_bits)
             except OSError:
                 pass
     return _allowed
+
+
+def is_allowed(addr):
+    try:
+        ip = ipaddress.ip_address(addr.strip("[]").split("%")[0])
+    except ValueError:
+        return False
+    value = int(ip)
+    return any(value >> host_bits in prefixes for host_bits, prefixes in allowed_nets()[ip.version].items())
 
 
 def c(code, text):
@@ -213,7 +226,7 @@ def network(pids):
             s["blocked"].add(key)          # attempt that never connected (pf answered with a reset)
         elif state and state not in ACTIVE_STATES:
             continue                        # closing socket, no traffic
-        elif in_nets(rhost, allowed_nets()):
+        elif is_allowed(rhost):
             s["allowed"].add(key)          # RU, direct.conf, VPN server: allowed by design, but the real IP is seen
         elif ks_on():
             s["blocked"].add(key)          # pf drops every packet of it (rules keep no state)
@@ -285,11 +298,13 @@ def main():
                 "allowed": len(set().union(*(net.get(p, {}).get("allowed", set()) for p in pids))),
                 "blocked": len(set().union(*(net.get(p, {}).get("blocked", set()) for p in pids))),
             })
-        print(json.dumps({"total": len(group_of), "groups": out,
-                          "direct": sum(g["direct"] for g in out),
-                          "allowed": sum(g["allowed"] for g in out),
-                          "blocked": sum(g["blocked"] for g in out),
-                          "ks_on": ks_on()}, ensure_ascii=False))
+        result = {"total": len(group_of), "groups": out,
+                  "direct": sum(g["direct"] for g in out),
+                  "allowed": sum(g["allowed"] for g in out),
+                  "blocked": sum(g["blocked"] for g in out)}
+        if "--omit-ks-status" not in sys.argv[1:]:
+            result["ks_on"] = ks_on()
+        print(json.dumps(result, ensure_ascii=False))
         return 0 if not group_of else 1
 
     print(c("1", "check-ai") + c("2", "  AI-процессы и их сеть"))
