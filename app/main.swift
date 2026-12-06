@@ -80,6 +80,7 @@ if bundlePath != installPath {
         : "Move AI Kill Switch.app to /Applications, then open it there."
     alert.addButton(withTitle: "OK")
     alert.addButton(withTitle: "Installation Guide")
+    raise(alert)
     if alert.runModal() == .alertSecondButtonReturn {
         NSWorkspace.shared.open(URL(string: "https://github.com/mchibisov/ai-kill-switch/releases/latest")!)
     }

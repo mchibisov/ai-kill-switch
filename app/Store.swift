@@ -129,8 +129,7 @@ final class Store: ObservableObject {
     private let live: Bool
     private lazy var notifications = UNUserNotificationCenter.current()
     private var bag: Set<AnyCancellable> = []
-    private var slowTimer: Timer?
-    private var fastTimer: Timer?
+    private var ksTimer: Timer?
     private var aiTimer: Timer?
     private var vpnTimer: Timer?
     private var checkTimer: Timer?
@@ -164,7 +163,7 @@ final class Store: ObservableObject {
             .removeDuplicates { $0 == $1 }
             .sink { [weak self] _ in DispatchQueue.main.async { self?.onIconChange?() } }
             .store(in: &bag)
-        slowTimer = timer(60) { $0.refreshKS() }
+        scheduleKS()
         scheduleAI()
         scheduleVPN()
         scheduleCheck()
@@ -196,15 +195,17 @@ final class Store: ObservableObject {
     }
 
     func setPopoverOpen(_ open: Bool) {
+        let wasShowingStatus = popoverOpen || settingsOpen
         popoverOpen = open
         if open {
             refreshAll()
             refreshSubscription()
         }
-        updateFastTimer()
+        if wasShowingStatus != (popoverOpen || settingsOpen) { scheduleKS() }
     }
 
     func setSettingsOpen(_ open: Bool) {
+        let wasShowingStatus = popoverOpen || settingsOpen
         settingsOpen = open
         if open {
             refreshAll()
@@ -212,12 +213,12 @@ final class Store: ObservableObject {
             refreshSubscription()
             refreshAppSettings()
         }
-        updateFastTimer()
+        if wasShowingStatus != (popoverOpen || settingsOpen) { scheduleKS() }
     }
 
-    private func updateFastTimer() {
-        fastTimer?.invalidate()
-        fastTimer = popoverOpen || settingsOpen ? timer(3) { $0.refreshKS() } : nil
+    private func scheduleKS() {
+        ksTimer?.invalidate()
+        ksTimer = timer(popoverOpen || settingsOpen ? 3 : 60) { $0.refreshKS() }
     }
 
     func refreshAll() {
@@ -262,7 +263,7 @@ final class Store: ObservableObject {
             return
         }
         aiReading = true
-        runTool("check-ai", ["--json"]) { [weak self] r in
+        runTool("check-ai", ["--json", "--omit-ks-status"]) { [weak self] r in
             guard let self else { return }
             if let j = r.json {
                 let connections = j["direct"] as? Int ?? 0
